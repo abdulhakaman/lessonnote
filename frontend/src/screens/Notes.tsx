@@ -1,12 +1,14 @@
-﻿import { useEffect, useState, type ReactNode } from 'react'
+﻿import { useEffect, useState, type FormEvent, type ReactNode } from 'react'
 import {
   ArrowLeft,
   BookmarkSimple,
+  Cards,
   CaretDown,
   CaretRight,
   Exam,
   ListChecks,
   Microphone,
+  PencilSimple,
   Question,
   SpeakerHigh,
   Stop,
@@ -14,14 +16,17 @@ import {
   Warning,
   type Icon,
 } from '@phosphor-icons/react'
-import type { Note } from '../lib/api'
+import { api, type Note } from '../lib/api'
+import { announce } from '../lib/announce'
 import { useControls } from '../lib/hooks'
 import { hasVoice, speak, stopSpeaking } from '../lib/voice'
 import { BigButton } from '../components/BigButton'
 
 interface Props {
   note: Note
+  onRenamed: (note: Note) => void
   onQuiz: () => void
+  onFlashcards: () => void
   onNewClass: () => void
   onHome: () => void
 }
@@ -77,7 +82,79 @@ function NoteSection(props: { title: string; icon: Icon; tone: keyof typeof SECT
   )
 }
 
-export function Notes({ note, onQuiz, onNewClass, onHome }: Props) {
+function TitleEditor({ note, onRenamed }: Pick<Props, 'note' | 'onRenamed'>) {
+  const [editing, setEditing] = useState(false)
+  const [title, setTitle] = useState(note.title)
+  const [error, setError] = useState('')
+
+  async function save(e: FormEvent) {
+    e.preventDefault()
+    try {
+      onRenamed(await api.renameNote(note.id, title))
+      setEditing(false)
+      setError('')
+      announce('Title saved')
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not rename')
+    }
+  }
+
+  if (!editing) {
+    return (
+      <div className="flex flex-wrap items-center gap-3">
+        <h1 lang={note.out_lang} className="text-4xl font-bold">
+          {note.title}
+        </h1>
+        <button
+          type="button"
+          onClick={() => {
+            setTitle(note.title)
+            setEditing(true)
+          }}
+          className="flex min-h-12 items-center gap-2 rounded-xl border-2 border-border px-3 text-lg font-semibold transition-colors duration-200 hover:bg-muted"
+        >
+          <PencilSimple aria-hidden="true" weight="bold" className="size-5" />
+          Rename
+        </button>
+      </div>
+    )
+  }
+  return (
+    <form onSubmit={save} className="flex flex-col gap-2">
+      <h1 className="sr-only">{note.title}</h1>
+      <label className="flex min-w-0 flex-col gap-2 text-xl font-semibold">
+        Title
+        <input
+          value={title}
+          onChange={(e) => setTitle(e.target.value)}
+          lang={note.out_lang}
+          autoFocus
+          maxLength={200}
+          className="min-h-14 w-full min-w-0 rounded-xl border-2 border-border bg-background px-4 text-3xl font-bold text-foreground"
+        />
+      </label>
+      {error && (
+        <p role="alert" className="text-lg font-semibold text-destructive">
+          {error}
+        </p>
+      )}
+      <div className="flex flex-wrap gap-2">
+        <button type="submit" className="min-h-12 rounded-xl bg-primary px-5 text-xl font-bold text-on-primary">
+          Save
+        </button>
+        <button
+          type="button"
+          onClick={() => setEditing(false)}
+          className="min-h-12 rounded-xl border-2 border-border px-5 text-xl font-semibold hover:bg-muted"
+        >
+          Cancel
+        </button>
+      </div>
+    </form>
+  )
+}
+
+export function Notes({ note, onRenamed, onQuiz, onFlashcards, onNewClass, onHome }: Props) {
   const [reading, setReading] = useState(false)
   const [showTranscript, setShowTranscript] = useState(false)
   const [focusSegment, setFocusSegment] = useState<number | null>(null)
@@ -98,9 +175,14 @@ export function Notes({ note, onQuiz, onNewClass, onHome }: Props) {
     onQuiz()
   }
 
+  function startFlashcards() {
+    stopSpeaking()
+    onFlashcards()
+  }
+
   useControls(
-    { read: toggleRead, quiz: startQuiz, start: onNewClass, home: onHome },
-    { Space: toggleRead, q: startQuiz, n: onNewClass, h: onHome },
+    { read: toggleRead, quiz: startQuiz, flashcards: startFlashcards, start: onNewClass, home: onHome },
+    { Space: toggleRead, q: startQuiz, f: startFlashcards, n: onNewClass, h: onHome },
   )
 
   function openSource(id: number) {
@@ -126,9 +208,7 @@ export function Notes({ note, onQuiz, onNewClass, onHome }: Props) {
     <main id="main" tabIndex={-1} className="mx-auto flex min-h-screen max-w-5xl flex-col gap-5 p-4 md:p-6">
       <header className="rounded-2xl border-2 border-border bg-card p-6">
         <p className="text-lg font-semibold text-muted-foreground">{note.course_name}</p>
-        <h1 lang={note.out_lang} className="text-4xl font-bold">
-          {note.title}
-        </h1>
+        <TitleEditor note={note} onRenamed={onRenamed} />
         <p lang={note.out_lang} className="mt-3 max-w-[70ch] text-2xl leading-relaxed">
           {note.summary}
         </p>
@@ -141,7 +221,7 @@ export function Notes({ note, onQuiz, onNewClass, onHome }: Props) {
         )}
       </header>
 
-      <div className="grid gap-4 md:grid-cols-3">
+      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
         <BigButton
           tone="primary"
           icon={reading ? Stop : SpeakerHigh}
@@ -153,6 +233,11 @@ export function Notes({ note, onQuiz, onNewClass, onHome }: Props) {
         <BigButton tone="highlight" icon={Question} onClick={startQuiz} hint='Say "quiz me" or press Q'>
           Quiz me
         </BigButton>
+        {note.definitions.length > 0 && (
+          <BigButton tone="accent" icon={Cards} onClick={startFlashcards} hint='Say "flashcards" or press F'>
+            Flashcards
+          </BigButton>
+        )}
         <BigButton tone="neutral" icon={Microphone} onClick={onNewClass} hint='Say "start class" or press N'>
           New class
         </BigButton>

@@ -100,7 +100,7 @@ export function Quiz({ note, answerSec, onExit }: Props) {
     return r.correct
   }
 
-  useControls({ done: () => finishAnswer.current(), home: onExit }, { Space: () => finishAnswer.current(), Escape: onExit })
+  useControls({ done: () => finishAnswer.current(), nod: () => finishAnswer.current(), home: onExit }, { Space: () => finishAnswer.current(), Escape: onExit })
 
   const q = questions[index]
   const status: Record<Phase, string> = {

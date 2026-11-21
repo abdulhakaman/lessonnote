@@ -1,20 +1,26 @@
 import json
+import logging
 import time
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel
 
-from . import ai, config, db
+from . import ai, config, db, offline
+
+log = logging.getLogger(__name__)
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     db.init()
+    if not config.DEMO_MODE:
+        offline.preload()
     yield
 
 
-app = FastAPI(title="LissanNote API", lifespan=lifespan)
+app = FastAPI(title="Biʼire API", lifespan=lifespan)
 
 
 class SessionIn(BaseModel):
@@ -38,7 +44,58 @@ def _segment(row) -> dict:
         "end_sec": row["end_sec"],
         "langs": json.loads(row["langs"]),
         "text": row["text"],
+        "engine": row["engine"],
     }
+
+
+def _save_audio(session_id: int, seq: int, data: bytes) -> Path:
+    folder = config.AUDIO_DIR / str(session_id)
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"{seq}-{time.time_ns()}.audio"
+    path.write_bytes(data)
+    return path
+
+
+async def _retry_pending(session_id: int) -> int:
+    """Sends saved audio to Gemini again. Returns how many chunks are still waiting."""
+    with db.db() as conn:
+        pending = conn.execute(
+            "SELECT * FROM pending_chunks WHERE session_id = ? ORDER BY start_sec", (session_id,)
+        ).fetchall()
+    for i, p in enumerate(pending):
+        path = Path(p["audio_path"])
+        if not path.exists():
+            with db.db() as conn:
+                conn.execute("DELETE FROM pending_chunks WHERE id = ?", (p["id"],))
+            continue
+        with db.db() as conn:
+            prev = conn.execute(
+                "SELECT text FROM segments WHERE session_id = ? AND start_sec < ? AND engine = 'gemini' "
+                "ORDER BY start_sec DESC LIMIT 1",
+                (session_id, p["start_sec"]),
+            ).fetchone()
+        try:
+            result = await ai.transcribe(path.read_bytes(), p["mime"], prev["text"] if prev else "", p["seq"])
+        except ai.AIError as e:
+            log.warning("Session %s: %d chunks still waiting for Gemini: %s", session_id, len(pending) - i, e)
+            return len(pending) - i
+        text = result.get("text", "").strip()
+        langs = json.dumps(result.get("languages", []))
+        with db.db() as conn:
+            if p["segment_id"] and text:
+                conn.execute(
+                    "UPDATE segments SET text = ?, langs = ?, engine = 'gemini' WHERE id = ?", (text, langs, p["segment_id"])
+                )
+            elif p["segment_id"]:
+                conn.execute("DELETE FROM segments WHERE id = ?", (p["segment_id"],))
+            elif text:
+                conn.execute(
+                    "INSERT INTO segments (session_id, seq, start_sec, end_sec, langs, text) VALUES (?, ?, ?, ?, ?, ?)",
+                    (session_id, p["seq"], p["start_sec"], p["end_sec"], langs, text),
+                )
+            conn.execute("DELETE FROM pending_chunks WHERE id = ?", (p["id"],))
+        path.unlink(missing_ok=True)
+    return 0
 
 
 def _get_session(conn, session_id: int):
@@ -82,7 +139,7 @@ def _note_payload(conn, note_id: int) -> dict:
 
 @app.get("/api/health")
 def health():
-    return {"ok": True, "demo_mode": config.DEMO_MODE, "model": config.GEMINI_MODEL}
+    return {"ok": True, "demo_mode": config.DEMO_MODE, "model": config.GEMINI_MODEL, "offline_asr": offline.status()}
 
 
 @app.post("/api/sessions")
@@ -96,6 +153,46 @@ def create_session(body: SessionIn):
         return {"session_id": cur.lastrowid}
 
 
+@app.get("/api/sessions/unfinished")
+def unfinished_sessions():
+    """Lectures with captured speech but no notes, e.g. the tab closed or notes failed while offline."""
+    with db.db() as conn:
+        rows = conn.execute(
+            """SELECT s.id AS session_id, nb.course_name, s.started_at,
+                      (SELECT COUNT(*) FROM segments g WHERE g.session_id = s.id)
+                    + (SELECT COUNT(*) FROM pending_chunks p WHERE p.session_id = s.id AND p.segment_id IS NULL) AS parts
+               FROM sessions s JOIN notebooks nb ON nb.id = s.notebook_id
+               WHERE s.status != 'done' AND s.started_at > ?
+                 AND NOT EXISTS (SELECT 1 FROM notes n WHERE n.session_id = s.id)
+               ORDER BY s.started_at DESC""",
+            (time.time() - 14 * 86400,),
+        ).fetchall()
+        return [dict(r) for r in rows if r["parts"] > 0]
+
+
+def _delete_session(conn, session_id: int) -> None:
+    for p in conn.execute("SELECT audio_path FROM pending_chunks WHERE session_id = ?", (session_id,)).fetchall():
+        Path(p["audio_path"]).unlink(missing_ok=True)
+    note = conn.execute("SELECT id FROM notes WHERE session_id = ?", (session_id,)).fetchone()
+    if note:
+        conn.execute("DELETE FROM quiz_attempts WHERE note_id = ?", (note["id"],))
+        conn.execute("DELETE FROM notes WHERE id = ?", (note["id"],))
+    for table in ("pending_chunks", "bookmarks", "segments"):
+        conn.execute(f"DELETE FROM {table} WHERE session_id = ?", (session_id,))
+    conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+
+
+@app.delete("/api/sessions/{session_id}")
+def discard_session(session_id: int):
+    """Throws away an unfinished lecture. Lectures that have notes are deleted through their note."""
+    with db.db() as conn:
+        _get_session(conn, session_id)
+        if conn.execute("SELECT 1 FROM notes WHERE session_id = ?", (session_id,)).fetchone():
+            raise HTTPException(409, "This lecture has notes; delete the note instead")
+        _delete_session(conn, session_id)
+    return {"ok": True}
+
+
 @app.post("/api/sessions/{session_id}/chunks")
 async def add_chunk(
     session_id: int,
@@ -105,7 +202,8 @@ async def add_chunk(
     end_sec: float = Form(...),
 ):
     with db.db() as conn:
-        if _get_session(conn, session_id)["status"] != "recording":
+        # "failed" too: chunks saved in the browser may arrive after a notes attempt failed offline.
+        if _get_session(conn, session_id)["status"] not in ("recording", "failed"):
             raise HTTPException(409, "Session is no longer recording")
         prev = conn.execute(
             "SELECT text FROM segments WHERE session_id = ? AND start_sec < ? ORDER BY start_sec DESC LIMIT 1",
@@ -113,21 +211,35 @@ async def add_chunk(
         ).fetchone()
 
     data = await audio.read()
+    mime = audio.content_type or "audio/wav"
     try:
-        result = await ai.transcribe(data, audio.content_type or "audio/wav", prev["text"] if prev else "", seq)
+        result = await ai.transcribe(data, mime, prev["text"] if prev else "", seq)
+        engine = "gemini"
+        error = ""
     except ai.AIError as e:
-        raise HTTPException(502, str(e)) from e
+        # Keep the audio for a Gemini retry, and show English-only offline text meanwhile.
+        error = str(e)
+        path = _save_audio(session_id, seq, data)
+        text = await offline.transcribe(data)
+        result = {"text": text, "languages": ["en"] if text else []}
+        engine = "offline"
 
     text = result.get("text", "").strip()
-    if not text:
-        return {"segment": None}
     with db.db() as conn:
-        cur = conn.execute(
-            "INSERT INTO segments (session_id, seq, start_sec, end_sec, langs, text) VALUES (?, ?, ?, ?, ?, ?)",
-            (session_id, seq, start_sec, end_sec, json.dumps(result.get("languages", [])), text),
-        )
-        row = conn.execute("SELECT * FROM segments WHERE id = ?", (cur.lastrowid,)).fetchone()
-        return {"segment": _segment(row)}
+        row = None
+        if text:
+            cur = conn.execute(
+                "INSERT INTO segments (session_id, seq, start_sec, end_sec, langs, text, engine) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (session_id, seq, start_sec, end_sec, json.dumps(result.get("languages", [])), text, engine),
+            )
+            row = conn.execute("SELECT * FROM segments WHERE id = ?", (cur.lastrowid,)).fetchone()
+        if engine == "offline":
+            conn.execute(
+                "INSERT INTO pending_chunks (session_id, segment_id, seq, start_sec, end_sec, mime, audio_path) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (session_id, row["id"] if row else None, seq, start_sec, end_sec, mime, str(path)),
+            )
+        return {"segment": _segment(row) if row else None, "saved_for_retry": engine == "offline", "warning": error}
 
 
 @app.post("/api/sessions/{session_id}/bookmarks")
@@ -149,6 +261,18 @@ async def end_session(session_id: int, body: EndIn):
         existing = conn.execute("SELECT id FROM notes WHERE session_id = ?", (session_id,)).fetchone()
         if existing:
             return _note_payload(conn, existing["id"])
+
+    waiting = await _retry_pending(session_id)
+    if waiting:
+        with db.db() as conn:
+            conn.execute("UPDATE sessions SET status = 'failed', ended_at = ? WHERE id = ?", (time.time(), session_id))
+        raise HTTPException(
+            503,
+            f"Gemini still can't be reached. {waiting} part(s) of this lecture are saved and will be "
+            "transcribed in all languages when you try again online.",
+        )
+
+    with db.db() as conn:
         course = conn.execute("SELECT course_name FROM notebooks WHERE id = ?", (session["notebook_id"],)).fetchone()
         segments = [
             _segment(r)
@@ -195,14 +319,46 @@ async def end_session(session_id: int, body: EndIn):
         return _note_payload(conn, cur.lastrowid)
 
 
-@app.get("/api/notes")
-def list_notes():
+@app.get("/api/notebooks")
+def list_notebooks():
     with db.db() as conn:
         rows = conn.execute(
-            """SELECT n.id, n.title, n.created_at, nb.course_name FROM notes n
-               JOIN sessions s ON s.id = n.session_id
-               JOIN notebooks nb ON nb.id = s.notebook_id
-               ORDER BY n.created_at DESC LIMIT 20"""
+            """SELECT nb.id, nb.course_name, COUNT(n.id) AS note_count, MAX(n.created_at) AS last_at
+               FROM notebooks nb
+               JOIN sessions s ON s.notebook_id = nb.id
+               JOIN notes n ON n.session_id = s.id
+               GROUP BY nb.id ORDER BY last_at DESC"""
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def _like(text: str) -> str:
+    return "%" + text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+
+
+@app.get("/api/notes")
+def list_notes(notebook_id: int | None = None, q: str = ""):
+    """Every note, newest first. `q` searches titles, note content and the transcript."""
+    where, args = [], []
+    if notebook_id is not None:
+        where.append("nb.id = ?")
+        args.append(notebook_id)
+    if q.strip():
+        like = _like(q.strip())
+        where.append(
+            """(n.title LIKE ? ESCAPE '\\' OR n.summary LIKE ? ESCAPE '\\' OR n.definitions LIKE ? ESCAPE '\\'
+                OR n.takeaways LIKE ? ESCAPE '\\' OR n.exam_hints LIKE ? ESCAPE '\\'
+                OR EXISTS (SELECT 1 FROM segments g WHERE g.session_id = s.id AND g.text LIKE ? ESCAPE '\\'))"""
+        )
+        args += [like] * 6
+    with db.db() as conn:
+        rows = conn.execute(
+            f"""SELECT n.id, n.title, n.created_at, nb.id AS notebook_id, nb.course_name FROM notes n
+                JOIN sessions s ON s.id = n.session_id
+                JOIN notebooks nb ON nb.id = s.notebook_id
+                {"WHERE " + " AND ".join(where) if where else ""}
+                ORDER BY n.created_at DESC""",
+            args,
         ).fetchall()
         return [dict(r) for r in rows]
 
@@ -211,6 +367,30 @@ def list_notes():
 def get_note(note_id: int):
     with db.db() as conn:
         return _note_payload(conn, note_id)
+
+
+class NoteUpdate(BaseModel):
+    title: str
+
+
+@app.patch("/api/notes/{note_id}")
+def rename_note(note_id: int, body: NoteUpdate):
+    title = body.title.strip()
+    if not title:
+        raise HTTPException(422, "The title cannot be empty")
+    with db.db() as conn:
+        _note_payload(conn, note_id)
+        conn.execute("UPDATE notes SET title = ? WHERE id = ?", (title[:200], note_id))
+        return _note_payload(conn, note_id)
+
+
+@app.delete("/api/notes/{note_id}")
+def delete_note(note_id: int):
+    """Deletes the note together with its lecture: transcript, bookmarks and quiz history."""
+    with db.db() as conn:
+        note = _note_payload(conn, note_id)
+        _delete_session(conn, note["session_id"])
+    return {"ok": True}
 
 
 @app.post("/api/notes/{note_id}/quiz")

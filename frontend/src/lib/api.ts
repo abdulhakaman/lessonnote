@@ -7,6 +7,22 @@ export interface Segment {
   end_sec: number
   langs: string[]
   text: string
+  /** `offline`: English-only local transcription, replaced by Gemini's when it is reachable again. */
+  engine: 'gemini' | 'offline'
+}
+
+export interface ChunkResult {
+  segment: Segment | null
+  /** Gemini failed; the backend kept the audio to transcribe again before notes are built. */
+  saved_for_retry: boolean
+  warning: string
+}
+
+export interface UnfinishedSession {
+  session_id: number
+  course_name: string
+  started_at: number
+  parts: number
 }
 
 export interface Item {
@@ -38,8 +54,16 @@ export interface Note {
 export interface NoteSummary {
   id: number
   title: string
+  notebook_id: number
   course_name: string
   created_at: number
+}
+
+export interface Notebook {
+  id: number
+  course_name: string
+  note_count: number
+  last_at: number
 }
 
 export interface QuizQuestion {
@@ -54,16 +78,36 @@ export interface QuizResult {
   expected: string
 }
 
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    /** HTTP status, or 0 when the backend could not be reached at all. */
+    readonly status: number,
+  ) {
+    super(message)
+  }
+
+  /** Worth trying again later: the network or backend was down, not a bad request. */
+  get retryable() {
+    return this.status === 0 || this.status >= 500
+  }
+}
+
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
-  const r = await fetch(`/api${path}`, init)
+  let r: Response
+  try {
+    r = await fetch(`/api${path}`, init)
+  } catch {
+    throw new ApiError('Cannot reach the Biʼire server. Check the connection.', 0)
+  }
   if (!r.ok) {
     let msg = `${r.status} ${r.statusText}`
     try {
       msg = (await r.json()).detail ?? msg
     } catch {
-      // non-JSON error body
+      // non-JSON error body, e.g. the dev proxy's 502 when the backend is down
     }
-    throw new Error(msg)
+    throw new ApiError(msg, r.status)
   }
   return r.json()
 }
@@ -85,17 +129,34 @@ export const api = {
     fd.append('seq', String(seq))
     fd.append('start_sec', startSec.toFixed(2))
     fd.append('end_sec', endSec.toFixed(2))
-    return req<{ segment: Segment | null }>(`/sessions/${sessionId}/chunks`, { method: 'POST', body: fd })
+    return req<ChunkResult>(`/sessions/${sessionId}/chunks`, { method: 'POST', body: fd })
   },
+
+  unfinished: () => req<UnfinishedSession[]>('/sessions/unfinished'),
+
+  discardSession: (sessionId: number) => req<{ ok: boolean }>(`/sessions/${sessionId}`, { method: 'DELETE' }),
 
   bookmark: (sessionId: number, at_sec: number, trigger_type: string) =>
     req<{ id: number; at_sec: number }>(`/sessions/${sessionId}/bookmarks`, post({ at_sec, trigger_type })),
 
   endSession: (sessionId: number, out_lang: Lang) => req<Note>(`/sessions/${sessionId}/end`, post({ out_lang })),
 
-  listNotes: () => req<NoteSummary[]>('/notes'),
+  listNotebooks: () => req<Notebook[]>('/notebooks'),
+
+  listNotes(filter: { notebookId?: number; q?: string } = {}) {
+    const p = new URLSearchParams()
+    if (filter.notebookId !== undefined) p.set('notebook_id', String(filter.notebookId))
+    if (filter.q?.trim()) p.set('q', filter.q.trim())
+    const qs = p.toString()
+    return req<NoteSummary[]>(`/notes${qs ? `?${qs}` : ''}`)
+  },
 
   getNote: (id: number) => req<Note>(`/notes/${id}`),
+
+  renameNote: (id: number, title: string) =>
+    req<Note>(`/notes/${id}`, { ...post({ title }), method: 'PATCH' }),
+
+  deleteNote: (id: number) => req<{ ok: boolean }>(`/notes/${id}`, { method: 'DELETE' }),
 
   createQuiz: (noteId: number) =>
     req<{ out_lang: Lang; questions: QuizQuestion[] }>(`/notes/${noteId}/quiz`, { method: 'POST' }),

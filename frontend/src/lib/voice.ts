@@ -6,7 +6,7 @@ const BCP47: Record<Lang, string> = { en: 'en-US', am: 'am-ET', om: 'om-ET' }
 let voices: SpeechSynthesisVoice[] = []
 let speechToken = 0
 
-if ('speechSynthesis' in window) {
+if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
   const load = () => (voices = speechSynthesis.getVoices())
   load()
   speechSynthesis.onvoiceschanged = load
@@ -73,17 +73,65 @@ export const cues = {
 
 // ---------- Voice commands (English wake phrases via the Web Speech API) ----------
 
-export type Command = 'start' | 'stop' | 'bookmark' | 'quiz' | 'read' | 'done' | 'home'
+/** `nod` comes from the head-nod watcher, not from speech. */
+export type Command =
+  | 'start'
+  | 'stop'
+  | 'bookmark'
+  | 'quiz'
+  | 'flashcards'
+  | 'flip'
+  | 'gotit'
+  | 'again'
+  | 'read'
+  | 'done'
+  | 'home'
+  | 'notebooks'
+  | 'nod'
 
 const PATTERNS: [Command, RegExp][] = [
   ['start', /\b(start|begin) (the )?(class|lecture|recording)\b/],
   ['stop', /\b(end|stop|finish) (the )?(class|lecture|recording)\b/],
   ['bookmark', /\b(bookmark|mark (this|that))\b/],
   ['quiz', /\b(start (the )?quiz|quiz me|test me)\b/],
+  ['flashcards', /\b(flash ?cards?|study cards)\b/],
+  ['flip', /\b(flip( it| the card)?|show (me )?(the )?answer|turn (it )?over)\b/],
+  ['gotit', /\b(got it|i knew (it|that))\b/],
+  ['again', /\b(again|i forgot|didn'?t know)\b/],
   ['read', /\bread (my |the )?notes\b/],
   ['done', /\b(i'?m done|that'?s my answer|next question)\b/],
   ['home', /\b(go home|main menu)\b/],
+  ['notebooks', /\b(open|show) (my |the )?(notebooks?|notes list)\b/],
 ]
+
+/**
+ * "Hey Biʼire", plus the ways English speech recognition tends to mishear the name. The greeting
+ * is required because the loose spellings ("beer", "bear") are ordinary words on their own.
+ */
+const WAKE = /\b(?:hey|hi|ok|okay),? (?:bi[ʼ'’]?ire|bee? ?ire|bee? ?ira|bihire|biere|beery?|bear|biri|bira|biya|bia)\b/
+
+/** How long a bare wake phrase keeps the listener ready for a command. */
+export const WAKE_WINDOW_MS = 5000
+
+export interface Match {
+  command?: Command
+  /** The wake phrase was heard with no command after it. */
+  woke?: boolean
+}
+
+/**
+ * With `requireWake`, a command counts only after the wake phrase, either in the same breath
+ * ("hey Biʼire, bookmark") or within WAKE_WINDOW_MS of saying it alone (`armed`).
+ */
+export function matchCommand(heard: string, requireWake: boolean, armed: boolean): Match {
+  const text = heard.toLowerCase()
+  const wake = WAKE.exec(text)
+  const rest = wake ? text.slice(wake.index + wake[0].length) : text
+  if (!wake && requireWake && !armed) return {}
+  const hit = PATTERNS.find(([, re]) => re.test(rest))
+  if (hit) return { command: hit[0] }
+  return wake ? { woke: true } : {}
+}
 
 type Handler = (c: Command) => void
 let activeHandler: Handler | null = null
@@ -91,6 +139,10 @@ let activeHandler: Handler | null = null
 /** The currently visible screen registers what each command does. */
 export function setCommandHandler(h: Handler | null) {
   activeHandler = h
+}
+
+export function dispatchCommand(c: Command) {
+  activeHandler?.(c)
 }
 
 export function voiceCommandsSupported() {
@@ -102,9 +154,16 @@ export class CommandListener {
   private rec: any = null
   private running = false
   private fired = new Set<number>()
+  private woken = new Set<number>()
   private lastFire = 0
+  private armedUntil = 0
+  requireWake = false
 
-  constructor(private onHeard: (cmd: Command, heard: string) => void) {}
+  constructor(
+    private onHeard: (cmd: Command, heard: string) => void,
+    private onListening: (on: boolean) => void = () => {},
+    private onWake: () => void = () => {},
+  ) {}
 
   start() {
     const w = window as any
@@ -119,20 +178,31 @@ export class CommandListener {
       for (let i = e.resultIndex; i < e.results.length; i++) {
         if (this.fired.has(i)) continue
         const heard: string = e.results[i][0].transcript.toLowerCase()
-        const hit = PATTERNS.find(([, re]) => re.test(heard))
-        if (!hit || Date.now() - this.lastFire < 1500) continue
+        const now = Date.now()
+        const { command, woke } = matchCommand(heard, this.requireWake, now < this.armedUntil)
+        if (woke && !this.woken.has(i)) {
+          this.woken.add(i)
+          this.armedUntil = now + WAKE_WINDOW_MS
+          this.onWake()
+        }
+        if (!command || now - this.lastFire < 1500) continue
         this.fired.add(i)
-        this.lastFire = Date.now()
-        this.onHeard(hit[0], heard.trim())
-        activeHandler?.(hit[0])
+        this.lastFire = now
+        this.armedUntil = 0
+        this.onHeard(command, heard.trim())
+        dispatchCommand(command)
       }
     }
+    rec.onaudiostart = () => this.onListening(true)
     rec.onerror = (e: any) => {
       if (e.error === 'not-allowed' || e.error === 'service-not-allowed') this.running = false
     }
     rec.onend = () => {
       this.fired.clear()
+      this.woken.clear()
+      // Chrome ends recognition every so often; we restart right away, so only report a real stop.
       if (this.running) setTimeout(() => this.running && safeStart(rec), 250)
+      else this.onListening(false)
     }
     safeStart(rec)
     this.rec = rec
@@ -142,6 +212,7 @@ export class CommandListener {
     this.running = false
     this.rec?.abort()
     this.rec = null
+    this.onListening(false)
   }
 }
 

@@ -14,6 +14,9 @@ registerProcessor('capture', Capture);
 
 export type ChunkHandler = (wav: Blob, startSec: number, endSec: number) => void
 
+const PAUSE_SEC = 0.35
+const PAUSE_RATIO = 0.15
+
 export class ChunkRecorder {
   private ctx?: AudioContext
   private stream?: MediaStream
@@ -22,11 +25,33 @@ export class ChunkRecorder {
   private frameSamples = 0
   private totalSamples = 0
   private chunkStartSample = 0
+  private currentLevel = 0
+  private quietSamples = 0
+  private speechPeak = 0
 
+  /**
+   * Chunks whose loudest sample is below `minPeak` (0..1) are treated as silence:
+   * `onSilent` is called instead of `onChunk`. 0 keeps everything.
+   * With `minSec` below `chunkSec`, a chunk is cut at the first pause after `minSec`,
+   * so text arrives sooner and words are not split; `chunkSec` is the upper limit.
+   */
   constructor(
     private chunkSec: number,
     private onChunk: ChunkHandler,
+    private minPeak = 0,
+    private onSilent: () => void = () => {},
+    private minSec = chunkSec,
   ) {}
+
+  /** The input device the browser picked, e.g. "Microphone Array (Realtek)". */
+  deviceName() {
+    return this.stream?.getAudioTracks()[0]?.label ?? ''
+  }
+
+  /** Recent microphone loudness, 0..1, for a live level meter. */
+  level() {
+    return this.currentLevel
+  }
 
   async start() {
     this.stream = await navigator.mediaDevices.getUserMedia({
@@ -51,6 +76,11 @@ export class ChunkRecorder {
     return this.ctx ? this.totalSamples / this.ctx.sampleRate : 0
   }
 
+  /** Seconds recorded since the last chunk was sent. */
+  chunkElapsedSec() {
+    return this.ctx ? this.frameSamples / this.ctx.sampleRate : 0
+  }
+
   async stop() {
     if (!this.ctx) return
     const rate = this.ctx.sampleRate
@@ -62,10 +92,22 @@ export class ChunkRecorder {
   }
 
   private push(frame: Float32Array) {
+    let p = 0
+    for (let i = 0; i < frame.length; i++) p = Math.max(p, Math.abs(frame[i]))
+    this.currentLevel = Math.max(p, this.currentLevel * 0.85)
     this.frames.push(frame)
     this.frameSamples += frame.length
     this.totalSamples += frame.length
-    if (this.ctx && this.frameSamples >= this.chunkSec * this.ctx.sampleRate) this.flush()
+    if (!this.ctx) return
+    const rate = this.ctx.sampleRate
+
+    // A pause is a stretch well below recent speech loudness (room noise varies too much for a fixed level).
+    this.speechPeak = Math.max(p, this.speechPeak * 0.9995)
+    const quiet = p < Math.max(this.minPeak, this.speechPeak * PAUSE_RATIO)
+    this.quietSamples = quiet ? this.quietSamples + frame.length : 0
+
+    const atPause = this.frameSamples >= this.minSec * rate && this.quietSamples >= PAUSE_SEC * rate
+    if (atPause || this.frameSamples >= this.chunkSec * rate) this.flush()
   }
 
   private flush() {
@@ -80,8 +122,28 @@ export class ChunkRecorder {
     this.chunkStartSample += this.frameSamples
     this.frames = []
     this.frameSamples = 0
+    const p = peak(samples)
+    if (this.minPeak > 0 && p < this.minPeak) {
+      this.onSilent()
+      return
+    }
+    normalize(samples, p)
     this.onChunk(encodeWav(samples, rate), start, this.chunkStartSample / rate)
   }
+}
+
+function peak(samples: Float32Array): number {
+  let p = 0
+  for (let i = 0; i < samples.length; i++) p = Math.max(p, Math.abs(samples[i]))
+  return p
+}
+
+/** Boosts quiet recordings (far-away lecturer, laptop mic) so speech models hear them, up to 8x. */
+function normalize(samples: Float32Array, p: number) {
+  if (p <= 0) return
+  const gain = Math.min(8, 0.9 / p)
+  if (gain <= 1) return
+  for (let i = 0; i < samples.length; i++) samples[i] *= gain
 }
 
 function encodeWav(samples: Float32Array, rate: number): Blob {

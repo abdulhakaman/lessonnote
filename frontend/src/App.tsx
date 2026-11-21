@@ -1,14 +1,17 @@
-import { useEffect, useState } from 'react'
-import { ArrowClockwise, ArrowLeft, Ear, Microphone, MicrophoneSlash, Warning, Waveform } from '@phosphor-icons/react'
+import { useEffect, useRef, useState } from 'react'
+import { ArrowClockwise, ArrowLeft, Ear, Microphone, MicrophoneSlash, PenNib, VideoCamera, Warning } from '@phosphor-icons/react'
 import { api, type Lang, type Note } from './lib/api'
 import { SHORTCUTS_KEY, useStoredState } from './lib/hooks'
 import { announce } from './lib/announce'
 import { CommandListener, cues, speak, voiceCommandsSupported } from './lib/voice'
+import type { NodSensitivity } from './lib/nod'
+import { useHeadNod, type NodStatus } from './lib/useHeadNod'
 import { BigButton } from './components/BigButton'
 import { Home } from './screens/Home'
-import { Recording } from './screens/Recording'
+import { Recording, type LiveSpeed } from './screens/Recording'
 import { Notes } from './screens/Notes'
 import { Quiz } from './screens/Quiz'
+import { Flashcards } from './screens/Flashcards'
 
 type Screen =
   | { name: 'home' }
@@ -16,7 +19,16 @@ type Screen =
   | { name: 'processing'; sessionId: number }
   | { name: 'notes' }
   | { name: 'quiz' }
+  | { name: 'flashcards' }
   | { name: 'error'; message: string; retrySessionId?: number }
+
+const NOD_STATUS: Record<NodStatus, string> = {
+  off: '',
+  loading: 'Starting camera…',
+  watching: 'Watching for nods',
+  'no-face': 'Camera can’t see your face',
+  error: 'Head-nod unavailable',
+}
 
 export default function App() {
   const [screen, setScreen] = useState<Screen>({ name: 'home' })
@@ -27,6 +39,17 @@ export default function App() {
   const [shortcuts, setShortcuts] = useStoredState(SHORTCUTS_KEY, true)
   const [demoMode, setDemoMode] = useState<boolean | null>(null)
   const [heard, setHeard] = useState('')
+  const [listening, setListening] = useState(false)
+  const [headNodOn, setHeadNodOn] = useStoredState('ln.headNod', false)
+  const [nodSensitivity, setNodSensitivity] = useStoredState<NodSensitivity>('ln.nodSensitivity', 'normal')
+  const [nodCamera, setNodCamera] = useStoredState('ln.nodCamera', '')
+  const [liveSpeed, setLiveSpeed] = useStoredState<LiveSpeed>('ln.liveSpeed', 'fast')
+  const [requireWake, setRequireWake] = useStoredState('ln.requireWake', false)
+  const listenerRef = useRef<CommandListener | null>(null)
+  const headNod = useHeadNod(headNodOn, nodSensitivity, nodCamera, () => {
+    setHeard('double nod')
+    announce('Double nod')
+  })
 
   useEffect(() => {
     const titles: Record<Screen['name'], string> = {
@@ -35,21 +58,35 @@ export default function App() {
       processing: 'Building notes',
       notes: note?.title ?? 'Notes',
       quiz: 'Quiz',
+      flashcards: 'Flashcards',
       error: 'Error',
     }
-    document.title = `${titles[screen.name]} · LissanNote`
+    document.title = `${titles[screen.name]} · Biʼire`
     if (screen.name !== 'home') document.getElementById('main')?.focus({ preventScroll: true })
   }, [screen, note])
 
   useEffect(() => {
     api.health().then((h) => setDemoMode(h.demo_mode)).catch(() => setDemoMode(null))
-    const listener = new CommandListener((_, text) => {
-      setHeard(text)
-      announce(`Heard: ${text}`)
-    })
+    const listener = new CommandListener(
+      (_, text) => {
+        setHeard(text)
+        announce(`Heard: ${text}`)
+      },
+      setListening,
+      () => {
+        cues.listen()
+        setHeard('Hey Biʼire')
+        announce('Listening for a command')
+      },
+    )
     listener.start()
+    listenerRef.current = listener
     return () => listener.stop()
   }, [])
+
+  useEffect(() => {
+    if (listenerRef.current) listenerRef.current.requireWake = requireWake
+  }, [requireWake])
 
   useEffect(() => {
     if (!heard) return
@@ -95,30 +132,39 @@ export default function App() {
       </a>
       <header className="flex flex-wrap items-center justify-between gap-3 px-6 pt-4 text-lg">
         <span className="flex items-center gap-2 font-display text-2xl font-bold tracking-tight">
-          <Waveform aria-hidden="true" weight="bold" className="size-8 text-primary" />
-          <span>
-            Lissan<span className="text-primary">Note</span>
-          </span>
+          <PenNib aria-hidden="true" weight="bold" className="size-8 text-primary" />
+          <span lang="am">ብዕሬ</span>
+          <span className="text-primary">Biʼire</span>
         </span>
         <span className="flex flex-wrap items-center gap-3">
           {demoMode && (
             <span className="rounded-md bg-highlight px-3 py-1 text-base font-bold text-on-highlight">Demo mode</span>
           )}
           <span className="flex items-center gap-2 font-semibold text-muted-foreground">
-            {voiceOn ? (
+            {voiceOn && listening ? (
               <Microphone aria-hidden="true" weight="bold" className="size-6 text-accent" />
             ) : (
               <MicrophoneSlash aria-hidden="true" weight="bold" className="size-6" />
             )}
-            {voiceOn ? 'Voice control on' : 'Voice control needs Chrome or Edge'}
+            {!voiceOn ? 'Voice control needs Chrome or Edge' : listening ? 'Listening' : 'Voice control off'}
           </span>
+          {headNod.status !== 'off' && (
+            <span className="flex items-center gap-2 font-semibold text-muted-foreground">
+              <VideoCamera
+                aria-hidden="true"
+                weight="bold"
+                className={`size-6 ${headNod.status === 'watching' ? 'text-accent' : ''}`}
+              />
+              {NOD_STATUS[headNod.status]}
+            </span>
+          )}
         </span>
       </header>
 
       {heard && (
         <div
           aria-hidden="true"
-          className="fixed bottom-6 left-1/2 z-10 flex -translate-x-1/2 items-center gap-2 rounded-xl bg-primary px-6 py-3 text-xl font-bold text-on-primary shadow-lg"
+          className="fixed bottom-24 left-1/2 z-20 flex -translate-x-1/2 items-center gap-2 rounded-xl bg-primary px-6 py-3 text-xl font-bold text-on-primary shadow-lg"
         >
           <Ear aria-hidden="true" weight="bold" className="size-6" />
           Heard: “{heard}”
@@ -135,8 +181,21 @@ export default function App() {
           setAnswerSec={setAnswerSec}
           shortcuts={shortcuts}
           setShortcuts={setShortcuts}
+          headNodOn={headNodOn}
+          setHeadNodOn={setHeadNodOn}
+          nodSensitivity={nodSensitivity}
+          setNodSensitivity={setNodSensitivity}
+          nodCamera={nodCamera}
+          setNodCamera={setNodCamera}
+          liveSpeed={liveSpeed}
+          setLiveSpeed={setLiveSpeed}
+          requireWake={requireWake}
+          setRequireWake={setRequireWake}
+          headNod={headNod}
+          listening={listening}
           onStart={startClass}
           onOpenNote={openNote}
+          onBuildNotes={buildNotes}
         />
       )}
 
@@ -144,6 +203,7 @@ export default function App() {
         <Recording
           key={screen.key}
           course={course}
+          speed={liveSpeed}
           onFinished={buildNotes}
           onFailed={(message) => setScreen({ name: 'error', message })}
         />
@@ -163,11 +223,22 @@ export default function App() {
       )}
 
       {screen.name === 'notes' && note && (
-        <Notes note={note} onQuiz={() => setScreen({ name: 'quiz' })} onNewClass={startClass} onHome={() => setScreen({ name: 'home' })} />
+        <Notes
+          note={note}
+          onRenamed={setNote}
+          onQuiz={() => setScreen({ name: 'quiz' })}
+          onFlashcards={() => setScreen({ name: 'flashcards' })}
+          onNewClass={startClass}
+          onHome={() => setScreen({ name: 'home' })}
+        />
       )}
 
       {screen.name === 'quiz' && note && (
         <Quiz note={note} answerSec={answerSec} onExit={() => setScreen({ name: 'notes' })} />
+      )}
+
+      {screen.name === 'flashcards' && note && (
+        <Flashcards note={note} onExit={() => setScreen({ name: 'notes' })} />
       )}
 
       {screen.name === 'error' && (

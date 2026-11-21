@@ -23,7 +23,20 @@ CREATE TABLE IF NOT EXISTS segments (
     start_sec REAL NOT NULL,
     end_sec REAL NOT NULL,
     langs TEXT NOT NULL,
-    text TEXT NOT NULL
+    text TEXT NOT NULL,
+    engine TEXT NOT NULL DEFAULT 'gemini'
+);
+-- Audio Gemini could not transcribe yet. segment_id points at the offline (English-only)
+-- text shown meanwhile, if there was any. Retried before notes are built.
+CREATE TABLE IF NOT EXISTS pending_chunks (
+    id INTEGER PRIMARY KEY,
+    session_id INTEGER NOT NULL REFERENCES sessions(id),
+    segment_id INTEGER REFERENCES segments(id),
+    seq INTEGER NOT NULL,
+    start_sec REAL NOT NULL,
+    end_sec REAL NOT NULL,
+    mime TEXT NOT NULL,
+    audio_path TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS bookmarks (
     id INTEGER PRIMARY KEY,
@@ -72,6 +85,13 @@ def db():
         conn.close()
 
 
+# Columns added after the first release; CREATE TABLE IF NOT EXISTS does not add them to old databases.
+MIGRATIONS = [("segments", "engine", "TEXT NOT NULL DEFAULT 'gemini'")]
+
+
 def init() -> None:
     with db() as conn:
         conn.executescript(SCHEMA)
+        for table, column, decl in MIGRATIONS:
+            if column not in {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")

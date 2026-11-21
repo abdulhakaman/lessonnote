@@ -4,3 +4,6 @@ dist/
 __pycache__/
 *.db
 .env
+backend/models/
+backend/audio/
+frontend/public/mediapipe/vision_wasm_*

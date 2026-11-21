@@ -1,0 +1,15 @@
+# Optional: offline English transcription when Gemini is unreachable.
+#
+# faster-whisper asks for onnxruntime, which has no Python 3.15 build yet. It is only used
+# for faster-whisper's own voice filter, which this app does not use, so install like this:
+#
+#   pip install -r requirements-offline.txt
+#   pip install --no-deps faster-whisper
+#   python scripts/download_offline_model.py
+#
+av>=19
+ctranslate2
+tokenizers
+huggingface_hub
+numpy
+tqdm
