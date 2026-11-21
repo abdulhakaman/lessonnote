@@ -16,11 +16,26 @@ export type ChunkHandler = (wav: Blob, startSec: number, endSec: number) => void
 
 const PAUSE_SEC = 0.35
 const PAUSE_RATIO = 0.15
+/**
+ * Some laptop microphone drivers add a large constant offset, even beyond full scale.
+ * Chrome's filter settling on it makes a full-scale spike when capture starts, so the first
+ * moment is muted and the offset removed (one-pole DC blocker, ~13 Hz cutoff at 16 kHz).
+ */
+const WARMUP_SEC = 0.5
+const DC_POLE = 0.995
+
+export async function listMicrophones() {
+  if (!navigator.mediaDevices?.enumerateDevices) return []
+  const devices = await navigator.mediaDevices.enumerateDevices()
+  return devices.filter((d) => d.kind === 'audioinput' && d.deviceId)
+}
 
 export class ChunkRecorder {
   private ctx?: AudioContext
   private stream?: MediaStream
   private node?: AudioWorkletNode
+  /** Holds the capture graph open without playing the mic back through the speakers. */
+  private sink?: MediaStreamAudioDestinationNode
   private frames: Float32Array[] = []
   private frameSamples = 0
   private totalSamples = 0
@@ -28,9 +43,11 @@ export class ChunkRecorder {
   private currentLevel = 0
   private quietSamples = 0
   private speechPeak = 0
+  private dcIn: number | null = null
+  private dcOut = 0
 
   /**
-   * Chunks whose loudest sample is below `minPeak` (0..1) are treated as silence:
+   * Chunks whose loudness is below `minPeak` (0..1) are treated as silence:
    * `onSilent` is called instead of `onChunk`. 0 keeps everything.
    * With `minSec` below `chunkSec`, a chunk is cut at the first pause after `minSec`,
    * so text arrives sooner and words are not split; `chunkSec` is the upper limit.
@@ -53,23 +70,42 @@ export class ChunkRecorder {
     return this.currentLevel
   }
 
-  async start() {
-    this.stream = await navigator.mediaDevices.getUserMedia({
-      audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true },
-    })
+  async start(deviceId = '') {
+    // Chrome's processing outputs pure silence for some drivers' offset signal; gain and offset are handled here instead.
+    const audio: MediaTrackConstraints = {
+      channelCount: 1,
+      echoCancellation: false,
+      noiseSuppression: false,
+      autoGainControl: false,
+    }
+    if (deviceId) audio.deviceId = { exact: deviceId }
+    try {
+      this.stream = await navigator.mediaDevices.getUserMedia({ audio })
+    } catch (e) {
+      if (!deviceId || !(e instanceof OverconstrainedError)) throw e
+      this.stream = await navigator.mediaDevices.getUserMedia({
+        audio: { channelCount: 1, echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+      })
+    }
     try {
       this.ctx = new AudioContext({ sampleRate: 16000 })
     } catch {
       this.ctx = new AudioContext()
+    }
+    await this.ctx.resume()
+    if (this.ctx.state !== 'running') {
+      throw new Error('Chrome blocked microphone audio. Click Start class again.')
     }
     const url = URL.createObjectURL(new Blob([WORKLET], { type: 'application/javascript' }))
     await this.ctx.audioWorklet.addModule(url)
     URL.revokeObjectURL(url)
     const source = this.ctx.createMediaStreamSource(this.stream)
     this.node = new AudioWorkletNode(this.ctx, 'capture')
-    this.node.port.onmessage = (e: MessageEvent<Float32Array>) => this.push(e.data)
+    this.node.port.onmessage = (e: MessageEvent<Float32Array>) => this.push(new Float32Array(e.data))
     source.connect(this.node)
-    this.node.connect(this.ctx.destination)
+    // Playing the mic into the speakers makes the recording empty on this driver. Keep the graph alive without playback.
+    this.sink = this.ctx.createMediaStreamDestination()
+    this.node.connect(this.sink)
   }
 
   elapsedSec() {
@@ -91,7 +127,19 @@ export class ChunkRecorder {
     this.ctx = undefined
   }
 
+  private removeOffset(frame: Float32Array) {
+    this.dcIn ??= frame[0]
+    for (let i = 0; i < frame.length; i++) {
+      const x = frame[i]
+      this.dcOut = x - this.dcIn + DC_POLE * this.dcOut
+      this.dcIn = x
+      frame[i] = this.dcOut
+    }
+    if (this.ctx && this.totalSamples < WARMUP_SEC * this.ctx.sampleRate) frame.fill(0)
+  }
+
   private push(frame: Float32Array) {
+    this.removeOffset(frame)
     let p = 0
     for (let i = 0; i < frame.length; i++) p = Math.max(p, Math.abs(frame[i]))
     this.currentLevel = Math.max(p, this.currentLevel * 0.85)
@@ -122,13 +170,31 @@ export class ChunkRecorder {
     this.chunkStartSample += this.frameSamples
     this.frames = []
     this.frameSamples = 0
+    // One full-scale click must not hide quiet speech, or count as speech by itself.
+    limitSpikes(samples)
     const p = peak(samples)
-    if (this.minPeak > 0 && p < this.minPeak) {
+    if (this.minPeak > 0 && rms(samples) < this.minPeak * 0.25) {
       this.onSilent()
       return
     }
     normalize(samples, p)
     this.onChunk(encodeWav(samples, rate), start, this.chunkStartSample / rate)
+  }
+}
+
+function rms(samples: Float32Array): number {
+  let s = 0
+  for (let i = 0; i < samples.length; i++) s += samples[i] * samples[i]
+  return Math.sqrt(s / samples.length)
+}
+
+/** Caps rare spikes (driver settling, a bump on the laptop) so the rest of the chunk can be gained up. */
+function limitSpikes(samples: Float32Array) {
+  const limit = Math.max(0.05, rms(samples) * 8)
+  for (let i = 0; i < samples.length; i++) {
+    const x = samples[i]
+    if (x > limit) samples[i] = limit
+    else if (x < -limit) samples[i] = -limit
   }
 }
 

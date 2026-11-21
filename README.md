@@ -79,6 +79,33 @@ If the connection drops during a lecture, audio is kept (in the browser and on t
 uploaded when it returns. Lectures that never got notes are listed under "Unfinished lectures" on
 the home screen.
 
+## Deploy
+
+One process serves the site and the API. Chrome only allows the microphone on `https://` or
+`localhost`, so a public address has to be HTTPS. The free Gemini plan is about 20 requests a
+day per model, and each few seconds of lecture is one request, so use **Quota saver** or a paid
+key for a real lecture.
+
+```powershell
+cd frontend
+npm run build
+cd ..\backend
+# In .env, set APP_PASSWORD to something you can share with the student.
+uvicorn app.main:app --port 8000
+```
+
+Open http://localhost:8000. `lissannote.db` and `audio/` stay in `backend/` (or wherever `DB_PATH`
+and `AUDIO_DIR` point). Hosts that wipe the disk on restart will lose lectures.
+
+For a public HTTPS address from this computer, with [cloudflared](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/) installed:
+
+```powershell
+cloudflared tunnel --url http://127.0.0.1:8000
+```
+
+The password screen appears because `APP_PASSWORD` is set. Anyone with the address and the
+password can read and delete the notes; there are no separate accounts.
+
 ## Tests
 
 ```powershell

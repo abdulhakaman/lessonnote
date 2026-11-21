@@ -1,10 +1,16 @@
+import hmac
+import io
 import json
 import logging
+import math
+import struct
 import time
+import wave
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel
 
 from . import ai, config, db, offline
@@ -21,6 +27,22 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(title="Biʼire API", lifespan=lifespan)
+
+# Built by `npm run build` in frontend/. Absent during `npm run dev`, where Vite serves the UI.
+FRONTEND_DIST = Path(__file__).resolve().parents[2] / "frontend" / "dist"
+OPEN_API = {"/api/health", "/api/login"}
+
+
+@app.middleware("http")
+async def require_password(request: Request, call_next):
+    if (
+        config.APP_PASSWORD
+        and request.url.path.startswith("/api")
+        and request.url.path not in OPEN_API
+        and not hmac.compare_digest(request.headers.get("x-app-password", ""), config.APP_PASSWORD)
+    ):
+        return JSONResponse({"detail": "Sign in required"}, status_code=401)
+    return await call_next(request)
 
 
 class SessionIn(BaseModel):
@@ -46,6 +68,23 @@ def _segment(row) -> dict:
         "text": row["text"],
         "engine": row["engine"],
     }
+
+
+def _wav_rms(data: bytes) -> float:
+    """Loudness of a 16-bit PCM WAV, 0..1. 0 when the file is not that format."""
+    try:
+        with wave.open(io.BytesIO(data)) as w:
+            raw = w.readframes(w.getnframes())
+            width = w.getsampwidth()
+    except wave.Error:
+        return 0.0
+    if width != 2 or len(raw) < 2:
+        return 0.0
+    n = len(raw) // 2
+    acc = 0.0
+    for (sample,) in struct.iter_unpack("<h", raw[: n * 2]):
+        acc += sample * sample
+    return math.sqrt(acc / n) / 32768.0
 
 
 def _save_audio(session_id: int, seq: int, data: bytes) -> Path:
@@ -139,7 +178,24 @@ def _note_payload(conn, note_id: int) -> dict:
 
 @app.get("/api/health")
 def health():
-    return {"ok": True, "demo_mode": config.DEMO_MODE, "model": config.GEMINI_MODEL, "offline_asr": offline.status()}
+    return {
+        "ok": True,
+        "demo_mode": config.DEMO_MODE,
+        "model": config.GEMINI_MODEL,
+        "offline_asr": offline.status(),
+        "auth_required": bool(config.APP_PASSWORD),
+    }
+
+
+class LoginIn(BaseModel):
+    password: str = ""
+
+
+@app.post("/api/login")
+def login(body: LoginIn):
+    if config.APP_PASSWORD and not hmac.compare_digest(body.password, config.APP_PASSWORD):
+        raise HTTPException(401, "Wrong password")
+    return {"ok": True}
 
 
 @app.post("/api/sessions")
@@ -177,7 +233,7 @@ def _delete_session(conn, session_id: int) -> None:
     if note:
         conn.execute("DELETE FROM quiz_attempts WHERE note_id = ?", (note["id"],))
         conn.execute("DELETE FROM notes WHERE id = ?", (note["id"],))
-    for table in ("pending_chunks", "bookmarks", "segments"):
+    for table in ("pending_chunks", "received_chunks", "bookmarks", "segments"):
         conn.execute(f"DELETE FROM {table} WHERE session_id = ?", (session_id,))
     conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
 
@@ -193,6 +249,19 @@ def discard_session(session_id: int):
     return {"ok": True}
 
 
+def _received_chunk(conn, session_id: int, seq: int) -> dict | None:
+    """The stored result for a part already handled, so a retried upload gets the same answer."""
+    if not conn.execute(
+        "SELECT 1 FROM received_chunks WHERE session_id = ? AND seq = ?", (session_id, seq)
+    ).fetchone():
+        return None
+    row = conn.execute("SELECT * FROM segments WHERE session_id = ? AND seq = ?", (session_id, seq)).fetchone()
+    pending = conn.execute(
+        "SELECT 1 FROM pending_chunks WHERE session_id = ? AND seq = ?", (session_id, seq)
+    ).fetchone()
+    return {"segment": _segment(row) if row else None, "saved_for_retry": pending is not None, "warning": ""}
+
+
 @app.post("/api/sessions/{session_id}/chunks")
 async def add_chunk(
     session_id: int,
@@ -201,10 +270,13 @@ async def add_chunk(
     start_sec: float = Form(...),
     end_sec: float = Form(...),
 ):
+    # Accepted in any status: a part saved in the browser can arrive after the notes were built,
+    # and refusing it would make the browser throw the audio away.
     with db.db() as conn:
-        # "failed" too: chunks saved in the browser may arrive after a notes attempt failed offline.
-        if _get_session(conn, session_id)["status"] not in ("recording", "failed"):
-            raise HTTPException(409, "Session is no longer recording")
+        _get_session(conn, session_id)
+        done = _received_chunk(conn, session_id, seq)
+        if done:
+            return done
         prev = conn.execute(
             "SELECT text FROM segments WHERE session_id = ? AND start_sec < ? ORDER BY start_sec DESC LIMIT 1",
             (session_id, start_sec),
@@ -212,10 +284,20 @@ async def add_chunk(
 
     data = await audio.read()
     mime = audio.content_type or "audio/wav"
+    path: Path | None = None
     try:
         result = await ai.transcribe(data, mime, prev["text"] if prev else "", seq)
         engine = "gemini"
         error = ""
+        # Gemini sometimes answers with empty text for a chunk that does contain speech.
+        # Keep an English offline transcript in that case; there is nothing to retry on Gemini.
+        loudness = _wav_rms(data)
+        if not result.get("text", "").strip() and loudness >= 0.01:
+            heard = (await offline.transcribe(data)).strip()
+            log.info("Session %s chunk %s: Gemini returned no words (rms %.3f)", session_id, seq, loudness)
+            if heard:
+                result = {"text": heard, "languages": ["en"]}
+                engine = "offline"
     except ai.AIError as e:
         # Keep the audio for a Gemini retry, and show English-only offline text meanwhile.
         error = str(e)
@@ -226,6 +308,14 @@ async def add_chunk(
 
     text = result.get("text", "").strip()
     with db.db() as conn:
+        claimed = conn.execute(
+            "INSERT OR IGNORE INTO received_chunks (session_id, seq) VALUES (?, ?)", (session_id, seq)
+        ).rowcount
+        if not claimed:
+            # The same part was uploaded twice at once and the other request already saved it.
+            if path is not None:
+                path.unlink(missing_ok=True)
+            return _received_chunk(conn, session_id, seq)
         row = None
         if text:
             cur = conn.execute(
@@ -233,13 +323,13 @@ async def add_chunk(
                 (session_id, seq, start_sec, end_sec, json.dumps(result.get("languages", [])), text, engine),
             )
             row = conn.execute("SELECT * FROM segments WHERE id = ?", (cur.lastrowid,)).fetchone()
-        if engine == "offline":
+        if path is not None:
             conn.execute(
                 "INSERT INTO pending_chunks (session_id, segment_id, seq, start_sec, end_sec, mime, audio_path) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (session_id, row["id"] if row else None, seq, start_sec, end_sec, mime, str(path)),
             )
-        return {"segment": _segment(row) if row else None, "saved_for_retry": engine == "offline", "warning": error}
+        return {"segment": _segment(row) if row else None, "saved_for_retry": path is not None, "warning": error}
 
 
 @app.post("/api/sessions/{session_id}/bookmarks")
@@ -439,3 +529,24 @@ async def answer_quiz(attempt_id: int, audio: UploadFile = File(...)):
             (result["heard"], int(result["correct"]), result["feedback"], attempt_id),
         )
     return {**result, "expected": row["expected"]}
+
+
+def _frontend_file(full_path: str) -> FileResponse:
+    root = FRONTEND_DIST.resolve()
+    index = root / "index.html"
+    if not index.is_file():
+        raise HTTPException(404, "The frontend is not built. In frontend/, run npm run build.")
+    candidate = (root / full_path).resolve() if full_path else index
+    if candidate.is_file() and candidate.is_relative_to(root):
+        return FileResponse(candidate)
+    return FileResponse(index)
+
+
+@app.get("/", include_in_schema=False)
+def frontend_root():
+    return _frontend_file("")
+
+
+@app.get("/{full_path:path}", include_in_schema=False)
+def frontend(full_path: str):
+    return _frontend_file(full_path)

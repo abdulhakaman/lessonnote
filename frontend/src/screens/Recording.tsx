@@ -4,7 +4,7 @@ import { api, ApiError, type ChunkResult, type Segment } from '../lib/api'
 import { ChunkRecorder } from '../lib/recorder'
 import { flushOutbox, outbox } from '../lib/outbox'
 import { useControls } from '../lib/hooks'
-import { cues } from '../lib/voice'
+import { cues, resumeCommandListener, yieldMicToRecorder } from '../lib/voice'
 import { announce } from '../lib/announce'
 import { BigButton } from '../components/BigButton'
 
@@ -24,7 +24,8 @@ const RETRY_MS = 5000
 interface Props {
   course: string
   speed: LiveSpeed
-  onFinished: (sessionId: number) => void
+  micId: string
+  onFinished: (sessionId: number, withoutQueued?: boolean) => void
   onFailed: (message: string) => void
 }
 
@@ -47,7 +48,7 @@ function LevelWave({ level }: { level: number }) {
   )
 }
 
-export function Recording({ course, speed, onFinished, onFailed }: Props) {
+export function Recording({ course, speed, micId, onFinished, onFailed }: Props) {
   const { min: minSec, max: maxSec } = LIVE_SPEEDS[speed] ?? LIVE_SPEEDS.fast
   const [phase, setPhase] = useState<'starting' | 'recording' | 'finishing' | 'waiting'>('starting')
   const [segments, setSegments] = useState<Segment[]>([])
@@ -70,6 +71,8 @@ export function Recording({ course, speed, onFinished, onFailed }: Props) {
   const segmentCount = useRef(0)
   const lastHeard = useRef(0)
   const started = useRef(false)
+  const deviceName = useRef('')
+  const sentChunks = useRef(0)
   const transcriptEnd = useRef<HTMLDivElement>(null)
 
   function accept(r: ChunkResult) {
@@ -107,14 +110,22 @@ export function Recording({ course, speed, onFinished, onFailed }: Props) {
     if (started.current) return
     started.current = true
     let timer = 0
+    let cancelled = false
     ;(async () => {
       try {
+        // Speech recognition already holds the mic; opening capture while it does records silence.
+        await yieldMicToRecorder()
+        if (cancelled) {
+          resumeCommandListener()
+          return
+        }
         const { session_id } = await api.createSession(course)
         sessionId.current = session_id
         const rec = new ChunkRecorder(
           maxSec,
           (wav, start, end) => {
             setSilentChunk(false)
+            sentChunks.current++
             const n = seq.current++
             setInFlight((c) => c + 1)
             const p: Promise<void> = api
@@ -138,8 +149,11 @@ export function Recording({ course, speed, onFinished, onFailed }: Props) {
           () => setSilentChunk(true),
           minSec,
         )
-        await rec.start()
+        await rec.start(micId)
+        deviceName.current = rec.deviceName()
         recorder.current = rec
+        // Recognition starts only after the capture stream exists. Starting it first records silence.
+        resumeCommandListener()
         setPhase('recording')
         cues.start()
         announce('Recording started')
@@ -152,13 +166,16 @@ export function Recording({ course, speed, onFinished, onFailed }: Props) {
           setQuiet(t - lastHeard.current > QUIET_WARN_SEC)
         }, 100)
       } catch (e) {
+        resumeCommandListener()
         cues.error()
         onFailed(e instanceof Error ? e.message : 'Could not start recording')
       }
     })()
     return () => {
+      cancelled = true
       window.clearInterval(timer)
       recorder.current?.stop()
+      resumeCommandListener()
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
@@ -201,17 +218,20 @@ export function Recording({ course, speed, onFinished, onFailed }: Props) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [phase, queued])
 
-  function complete() {
+  function complete(withoutQueued = false) {
     if (segmentCount.current === 0 && savedCount.current === 0) {
       cues.error()
+      const mic = deviceName.current ? ` Chrome is using “${deviceName.current}”.` : ''
       onFailed(
         chunkError
           ? `No speech could be transcribed: ${chunkError}`
-          : 'No speech was heard. Check that Chrome is using the right microphone and speak for a few seconds before ending.',
+          : sentChunks.current > 0
+            ? `The microphone picked up sound, but no words were recognized.${mic} Move closer and speak for a few seconds, or choose another microphone in Settings.`
+            : `No speech was heard.${mic} Check that Chrome is using the right microphone and speak for a few seconds before ending.`,
       )
       return
     }
-    onFinished(sessionId.current)
+    onFinished(sessionId.current, withoutQueued)
   }
 
   useControls(
@@ -318,7 +338,7 @@ export function Recording({ course, speed, onFinished, onFailed }: Props) {
               {queued} part{queued === 1 ? ' is' : 's are'} still on this device. Notes will be built as soon as they upload. You
               can also close this page; they will upload next time you open Biʼire.
             </p>
-            <BigButton tone="neutral" icon={Stop} onClick={complete} hint="The saved parts will not be in these notes">
+            <BigButton tone="neutral" icon={Stop} onClick={() => complete(true)} hint="The saved parts will not be in these notes">
               Build notes without them
             </BigButton>
           </div>

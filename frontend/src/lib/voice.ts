@@ -197,23 +197,45 @@ export class CommandListener {
     rec.onerror = (e: any) => {
       if (e.error === 'not-allowed' || e.error === 'service-not-allowed') this.running = false
     }
+    this.rec = rec
     rec.onend = () => {
+      // A replaced recognizer (stop, then start) must not restart the old one.
+      if (this.rec !== rec) return
       this.fired.clear()
       this.woken.clear()
       // Chrome ends recognition every so often; we restart right away, so only report a real stop.
-      if (this.running) setTimeout(() => this.running && safeStart(rec), 250)
+      if (this.running) setTimeout(() => this.running && this.rec === rec && safeStart(rec), 250)
       else this.onListening(false)
     }
     safeStart(rec)
-    this.rec = rec
   }
 
   stop() {
     this.running = false
-    this.rec?.abort()
+    const rec = this.rec
     this.rec = null
+    rec?.abort()
     this.onListening(false)
   }
+}
+
+let commandListener: CommandListener | null = null
+
+export function registerCommandListener(listener: CommandListener | null) {
+  commandListener = listener
+}
+
+/**
+ * Stops speech recognition before lecture capture opens the microphone.
+ * If recognition is already holding the mic, Chrome often gives the recorder a silent track.
+ */
+export function yieldMicToRecorder(): Promise<void> {
+  commandListener?.stop()
+  return new Promise((resolve) => setTimeout(resolve, 300))
+}
+
+export function resumeCommandListener() {
+  commandListener?.start()
 }
 
 function safeStart(rec: any) {

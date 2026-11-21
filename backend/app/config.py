@@ -26,5 +26,8 @@ AUDIO_DIR = Path(os.getenv("AUDIO_DIR", str(BASE_DIR / "audio")))
 # faster-whisper model for offline English transcription. Empty disables the fallback.
 OFFLINE_ASR_MODEL = os.getenv("OFFLINE_ASR_MODEL", "base.en").strip()
 MODELS_DIR = Path(os.getenv("MODELS_DIR", str(BASE_DIR / "models")))
+# Shared password for every API call except health and sign-in. Empty leaves the app open,
+# which is fine on localhost and wrong on a public address.
+APP_PASSWORD = os.getenv("APP_PASSWORD", "").strip()
 
 LANGS = {"en": "English", "am": "Amharic", "om": "Afaan Oromo"}

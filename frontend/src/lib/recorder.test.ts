@@ -43,6 +43,56 @@ describe('ChunkRecorder pause splitting', () => {
     ])
   })
 
+  it('removes a constant microphone offset before judging silence', async () => {
+    const run = (speech: number) => {
+      const wavs: Blob[] = []
+      let silent = 0
+      const rec = new ChunkRecorder(3, (wav) => wavs.push(wav), 0.02, () => silent++)
+      const internals = rec as unknown as { ctx: { sampleRate: number }; push: (f: Float32Array) => void }
+      internals.ctx = { sampleRate: RATE }
+      let n = 0
+      for (let i = 0; i < (6 * RATE) / FRAME; i++) {
+        const f = new Float32Array(FRAME)
+        for (let j = 0; j < FRAME; j++, n++) f[j] = -3.68 + speech * Math.sin(n / 7) + 0.002 * Math.sin(n)
+        internals.push(f)
+      }
+      return { wavs, silent }
+    }
+    const quiet = run(0)
+    expect(quiet).toEqual({ wavs: [], silent: 2 })
+
+    const spoken = run(0.05)
+    expect(spoken.silent).toBe(0)
+    expect(spoken.wavs).toHaveLength(2)
+    for (const wav of spoken.wavs) {
+      const pcm = new Int16Array((await wav.arrayBuffer()).slice(44))
+      const peak = Math.max(...pcm.map(Math.abs)) / 0x7fff
+      // Boosted up to 8x from 0.05, not clamped to full scale by the offset.
+      expect(peak).toBeGreaterThan(0.3)
+      expect(peak).toBeLessThan(0.95)
+    }
+  })
+
+  it('boosts quiet speech instead of letting one spike set the gain', async () => {
+    const wavs: Blob[] = []
+    const rec = new ChunkRecorder(3, (wav) => wavs.push(wav), 0.02)
+    const internals = rec as unknown as { ctx: { sampleRate: number }; push: (f: Float32Array) => void }
+    internals.ctx = { sampleRate: RATE }
+    let n = 0
+    for (let i = 0; i < (3 * RATE) / FRAME; i++) {
+      const f = new Float32Array(FRAME)
+      for (let j = 0; j < FRAME; j++, n++) f[j] = 0.04 * Math.sin(n / 7)
+      if (i === 200) f[0] = 1
+      internals.push(f)
+    }
+    expect(wavs).toHaveLength(1)
+    const pcm = new Int16Array((await wavs[0].arrayBuffer()).slice(44))
+    let loud = 0
+    for (let i = pcm.length - 8000; i < pcm.length; i++) loud = Math.max(loud, Math.abs(pcm[i]))
+    // 0.04 speech boosted after the click is ignored. A click-sized peak would leave it near 0.04.
+    expect(loud / 0x7fff).toBeGreaterThan(0.12)
+  })
+
   it('keeps fixed-length chunks when no minimum is given', () => {
     const chunks: number[] = []
     const rec = new ChunkRecorder(5, (_, s) => chunks.push(s))

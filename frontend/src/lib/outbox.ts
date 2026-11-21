@@ -44,32 +44,39 @@ export const outbox = {
     const all = await run<QueuedChunk[]>('readonly', (s) => s.getAll())
     return all.filter((c) => sessionId === undefined || c.sessionId === sessionId).sort((a, b) => a.seq - b.seq)
   },
+  async removeSession(sessionId: number) {
+    for (const c of await outbox.list(sessionId)) await outbox.remove(c.id!)
+  },
 }
 
-let flushing: Promise<number> | null = null
+/** The lecture was deleted, or the part itself is unusable: keeping it would block the queue forever. */
+const GONE = new Set([400, 404, 413, 422])
+
+let queue: Promise<unknown> = Promise.resolve()
 
 /**
- * Uploads queued chunks in order, stopping at the first one the server still cannot take.
- * Chunks the server rejects for good (e.g. the lecture was already turned into notes) are dropped.
- * Resolves to how many are still waiting.
+ * Uploads queued chunks in order, stopping at the first one the server cannot take yet.
+ * Calls run one after another, each with its own filter and callback, so two flushes never
+ * upload the same chunk at once. Resolves to how many chunks of `sessionId` (or all) are still waiting.
  */
 export function flushOutbox(sessionId?: number, onUploaded: (c: QueuedChunk, r: ChunkResult) => void = () => {}) {
-  flushing ??= (async () => {
-    try {
-      const queued = await outbox.list(sessionId)
-      for (let i = 0; i < queued.length; i++) {
-        const c = queued[i]
-        try {
-          onUploaded(c, await api.sendChunk(c.sessionId, c.wav, c.seq, c.startSec, c.endSec))
-        } catch (e) {
-          if (e instanceof ApiError && e.retryable) return queued.length - i
-        }
+  const job = queue.then(async () => {
+    const queued = await outbox.list(sessionId)
+    for (let i = 0; i < queued.length; i++) {
+      const c = queued[i]
+      let result: ChunkResult
+      try {
+        result = await api.sendChunk(c.sessionId, c.wav, c.seq, c.startSec, c.endSec)
+      } catch (e) {
+        if (!(e instanceof ApiError && GONE.has(e.status))) return queued.length - i
         await outbox.remove(c.id!)
+        continue
       }
-      return 0
-    } finally {
-      flushing = null
+      await outbox.remove(c.id!)
+      onUploaded(c, result)
     }
-  })()
-  return flushing
+    return 0
+  })
+  queue = job.catch(() => {})
+  return job
 }

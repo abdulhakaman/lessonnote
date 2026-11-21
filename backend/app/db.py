@@ -38,6 +38,12 @@ CREATE TABLE IF NOT EXISTS pending_chunks (
     mime TEXT NOT NULL,
     audio_path TEXT NOT NULL
 );
+-- Every chunk the server has finished handling, so a retried upload is not transcribed twice.
+CREATE TABLE IF NOT EXISTS received_chunks (
+    session_id INTEGER NOT NULL REFERENCES sessions(id),
+    seq INTEGER NOT NULL,
+    PRIMARY KEY (session_id, seq)
+);
 CREATE TABLE IF NOT EXISTS bookmarks (
     id INTEGER PRIMARY KEY,
     session_id INTEGER NOT NULL REFERENCES sessions(id),

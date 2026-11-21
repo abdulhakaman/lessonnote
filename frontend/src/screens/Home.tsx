@@ -3,9 +3,10 @@ import { BookOpenText, CaretRight, Check, ClockCounterClockwise, GearSix, Microp
 import { api, type Lang, type UnfinishedSession } from '../lib/api'
 import { announce } from '../lib/announce'
 import { useControls } from '../lib/hooks'
-import { flushOutbox } from '../lib/outbox'
+import { flushOutbox, outbox } from '../lib/outbox'
 import { headNodSupported, type NodSensitivity } from '../lib/nod'
 import type { useHeadNod } from '../lib/useHeadNod'
+import { listMicrophones } from '../lib/recorder'
 import { LIVE_SPEEDS, type LiveSpeed } from './Recording'
 import { Notebooks } from './Notebooks'
 
@@ -45,6 +46,8 @@ interface Props {
   setNodCamera: (id: string) => void
   liveSpeed: LiveSpeed
   setLiveSpeed: (s: LiveSpeed) => void
+  micId: string
+  setMicId: (id: string) => void
   headNod: ReturnType<typeof useHeadNod>
   listening: boolean
   onStart: () => void
@@ -117,9 +120,31 @@ export function Home(props: Props) {
   const { headNodOn, setHeadNodOn, nodSensitivity, setNodSensitivity, nodCamera, setNodCamera, headNod } = props
   const activeCamera = headNod.stream?.getVideoTracks()[0]?.getSettings().deviceId ?? nodCamera
   const [tab, setTab] = useState<Tab>('start')
+  const [mics, setMics] = useState<MediaDeviceInfo[]>([])
   const [unfinished, setUnfinished] = useState<UnfinishedSession[]>([])
   const [stillQueued, setStillQueued] = useState(0)
   const [showAllUnfinished, setShowAllUnfinished] = useState(false)
+
+  useEffect(() => {
+    if (tab !== 'settings') return
+    let cancel = false
+    ;(async () => {
+      let list = await listMicrophones()
+      if (!list.some((d) => d.label)) {
+        try {
+          const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+          stream.getTracks().forEach((t) => t.stop())
+          list = await listMicrophones()
+        } catch {
+          list = []
+        }
+      }
+      if (!cancel) setMics(list)
+    })()
+    return () => {
+      cancel = true
+    }
+  }, [tab])
 
   useEffect(() => {
     flushOutbox()
@@ -138,7 +163,10 @@ export function Home(props: Props) {
     if (!window.confirm(`Discard the ${u.course_name} lecture? Its transcript cannot be recovered.`)) return
     api
       .discardSession(u.session_id)
-      .then(() => {
+      .then(() => outbox.removeSession(u.session_id))
+      .then(() => outbox.list())
+      .then((left) => {
+        setStillQueued(left.length)
         setUnfinished((list) => list.filter((x) => x.session_id !== u.session_id))
         announce('Lecture discarded')
       })
@@ -275,6 +303,23 @@ export function Home(props: Props) {
                 <p className="text-base text-muted-foreground">
                   Faster text sends more requests to Gemini. On the free plan, use Quota saver for long lectures.
                 </p>
+              </fieldset>
+              <fieldset className="flex min-w-0 flex-col gap-2 md:col-span-2">
+                <legend className="mb-2 text-xl font-semibold">Microphone</legend>
+                {mics.length === 0 ? (
+                  <p className="text-xl text-muted-foreground">Allow the microphone, then reopen Settings to choose it.</p>
+                ) : (
+                  <div className="grid gap-2 sm:grid-cols-2">
+                    <Toggle pressed={props.micId === ''} onClick={() => props.setMicId('')}>
+                      Chrome default
+                    </Toggle>
+                    {mics.map((m, i) => (
+                      <Toggle key={m.deviceId} pressed={props.micId === m.deviceId} onClick={() => props.setMicId(m.deviceId)}>
+                        {m.label || `Microphone ${i + 1}`}
+                      </Toggle>
+                    ))}
+                  </div>
+                )}
               </fieldset>
               <fieldset className="flex min-w-0 flex-col gap-2">
                 <legend className="mb-2 text-xl font-semibold">Single-key shortcuts (Space, Q, N…)</legend>

@@ -93,12 +93,30 @@ export class ApiError extends Error {
   }
 }
 
+const AUTH_KEY = 'ln.password'
+
+export function authPassword() {
+  return localStorage.getItem(AUTH_KEY) ?? ''
+}
+
+export function setAuthPassword(password: string) {
+  if (password) localStorage.setItem(AUTH_KEY, password)
+  else localStorage.removeItem(AUTH_KEY)
+}
+
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
   let r: Response
+  const headers = new Headers(init?.headers)
+  const password = authPassword()
+  if (password) headers.set('X-App-Password', password)
   try {
-    r = await fetch(`/api${path}`, init)
+    r = await fetch(`/api${path}`, { ...init, headers })
   } catch {
     throw new ApiError('Cannot reach the Biʼire server. Check the connection.', 0)
+  }
+  if (r.status === 401 && path !== '/login') {
+    setAuthPassword('')
+    window.dispatchEvent(new Event('ln-signed-out'))
   }
   if (!r.ok) {
     let msg = `${r.status} ${r.statusText}`
@@ -119,7 +137,10 @@ const post = (body?: unknown): RequestInit => ({
 })
 
 export const api = {
-  health: () => req<{ ok: boolean; demo_mode: boolean; model: string }>('/health'),
+  health: () =>
+    req<{ ok: boolean; demo_mode: boolean; model: string; auth_required: boolean }>('/health'),
+
+  login: (password: string) => req<{ ok: boolean }>('/login', post({ password })),
 
   createSession: (course_name: string) => req<{ session_id: number }>('/sessions', post({ course_name })),
 

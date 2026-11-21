@@ -1,9 +1,10 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { ArrowClockwise, ArrowLeft, Ear, Microphone, MicrophoneSlash, PenNib, VideoCamera, Warning } from '@phosphor-icons/react'
-import { api, type Lang, type Note } from './lib/api'
+import { api, authPassword, setAuthPassword, type Lang, type Note } from './lib/api'
 import { SHORTCUTS_KEY, useStoredState } from './lib/hooks'
 import { announce } from './lib/announce'
-import { CommandListener, cues, speak, voiceCommandsSupported } from './lib/voice'
+import { flushOutbox } from './lib/outbox'
+import { CommandListener, cues, registerCommandListener, speak, voiceCommandsSupported } from './lib/voice'
 import type { NodSensitivity } from './lib/nod'
 import { useHeadNod, type NodStatus } from './lib/useHeadNod'
 import { BigButton } from './components/BigButton'
@@ -38,12 +39,16 @@ export default function App() {
   const [answerSec, setAnswerSec] = useStoredState('ln.answerSec', 15)
   const [shortcuts, setShortcuts] = useStoredState(SHORTCUTS_KEY, true)
   const [demoMode, setDemoMode] = useState<boolean | null>(null)
+  const [gate, setGate] = useState<'loading' | 'open' | 'locked'>('loading')
+  const [password, setPassword] = useState('')
+  const [signInError, setSignInError] = useState(false)
   const [heard, setHeard] = useState('')
   const [listening, setListening] = useState(false)
   const [headNodOn, setHeadNodOn] = useStoredState('ln.headNod', false)
   const [nodSensitivity, setNodSensitivity] = useStoredState<NodSensitivity>('ln.nodSensitivity', 'normal')
   const [nodCamera, setNodCamera] = useStoredState('ln.nodCamera', '')
   const [liveSpeed, setLiveSpeed] = useStoredState<LiveSpeed>('ln.liveSpeed', 'fast')
+  const [micId, setMicId] = useStoredState('ln.mic', '')
   const [requireWake, setRequireWake] = useStoredState('ln.requireWake', false)
   const listenerRef = useRef<CommandListener | null>(null)
   const headNod = useHeadNod(headNodOn, nodSensitivity, nodCamera, () => {
@@ -66,7 +71,17 @@ export default function App() {
   }, [screen, note])
 
   useEffect(() => {
-    api.health().then((h) => setDemoMode(h.demo_mode)).catch(() => setDemoMode(null))
+    api.health()
+      .then((h) => {
+        setDemoMode(h.demo_mode)
+        setGate(h.auth_required && !authPassword() ? 'locked' : 'open')
+      })
+      .catch(() => {
+        setDemoMode(null)
+        setGate('open')
+      })
+    const signedOut = () => setGate('locked')
+    window.addEventListener('ln-signed-out', signedOut)
     const listener = new CommandListener(
       (_, text) => {
         setHeard(text)
@@ -79,9 +94,14 @@ export default function App() {
         announce('Listening for a command')
       },
     )
+    registerCommandListener(listener)
     listener.start()
     listenerRef.current = listener
-    return () => listener.stop()
+    return () => {
+      window.removeEventListener('ln-signed-out', signedOut)
+      listener.stop()
+      registerCommandListener(null)
+    }
   }, [])
 
   useEffect(() => {
@@ -96,9 +116,22 @@ export default function App() {
 
   const startClass = () => setScreen({ name: 'recording', key: Date.now() })
 
-  async function buildNotes(sessionId: number) {
+  /** With `withoutQueued`, parts still saved in this browser are left out of the notes (and upload later). */
+  async function buildNotes(sessionId: number, withoutQueued = false) {
     setScreen({ name: 'processing', sessionId })
     try {
+      if (!withoutQueued) {
+        const left = await flushOutbox(sessionId)
+        if (left > 0) {
+          cues.error()
+          setScreen({
+            name: 'error',
+            message: `${left} part${left === 1 ? ' of this lecture is' : 's of this lecture are'} still saved on this device because the server can't be reached. Try again when you're back online.`,
+            retrySessionId: sessionId,
+          })
+          return
+        }
+      }
       const n = await api.endSession(sessionId, lang)
       setNote(n)
       setScreen({ name: 'notes' })
@@ -121,6 +154,55 @@ export default function App() {
   }
 
   const voiceOn = voiceCommandsSupported()
+
+  async function signIn(event: FormEvent) {
+    event.preventDefault()
+    setAuthPassword(password)
+    try {
+      await api.login(password)
+      setSignInError(false)
+      setGate('open')
+    } catch {
+      setAuthPassword('')
+      setSignInError(true)
+    }
+  }
+
+  if (gate !== 'open') {
+    return (
+      <main id="main" tabIndex={-1} className="mx-auto flex min-h-screen max-w-md flex-col justify-center gap-6 p-6">
+        <h1 className="flex items-center gap-2 font-display text-4xl font-bold">
+          <PenNib aria-hidden="true" weight="bold" className="size-10 text-primary" />
+          Biʼire
+        </h1>
+        {gate === 'loading' ? (
+          <p className="text-2xl">Starting…</p>
+        ) : (
+          <form onSubmit={signIn} className="flex flex-col gap-4">
+            <label className="flex flex-col gap-2 text-xl font-semibold">
+              Password
+              <input
+                type="password"
+                value={password}
+                autoFocus
+                autoComplete="current-password"
+                onChange={(e) => setPassword(e.target.value)}
+                className="min-h-14 rounded-xl border-2 border-border bg-background px-4 text-2xl"
+              />
+            </label>
+            {signInError && (
+              <p role="alert" className="text-xl font-semibold text-destructive">
+                That password is wrong.
+              </p>
+            )}
+            <button type="submit" className="min-h-16 rounded-2xl bg-accent text-2xl font-bold text-on-accent">
+              Sign in
+            </button>
+          </form>
+        )}
+      </main>
+    )
+  }
 
   return (
     <div className="min-h-screen bg-background text-foreground">
@@ -189,13 +271,15 @@ export default function App() {
           setNodCamera={setNodCamera}
           liveSpeed={liveSpeed}
           setLiveSpeed={setLiveSpeed}
+          micId={micId}
+          setMicId={setMicId}
           requireWake={requireWake}
           setRequireWake={setRequireWake}
           headNod={headNod}
           listening={listening}
           onStart={startClass}
           onOpenNote={openNote}
-          onBuildNotes={buildNotes}
+          onBuildNotes={(id) => buildNotes(id)}
         />
       )}
 
@@ -204,6 +288,7 @@ export default function App() {
           key={screen.key}
           course={course}
           speed={liveSpeed}
+          micId={micId}
           onFinished={buildNotes}
           onFailed={(message) => setScreen({ name: 'error', message })}
         />
