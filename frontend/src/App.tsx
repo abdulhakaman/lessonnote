@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { ArrowClockwise, ArrowLeft, Ear, Microphone, MicrophoneSlash, PenNib, VideoCamera, Warning } from '@phosphor-icons/react'
 import { api, authPassword, setAuthPassword, type Lang, type Note } from './lib/api'
@@ -11,17 +12,35 @@ import { BigButton } from './components/BigButton'
 import { Home } from './screens/Home'
 import { Recording, type LiveSpeed } from './screens/Recording'
 import { Notes } from './screens/Notes'
+=======
+import { useEffect, useRef, useState } from 'react'
+import { ArrowClockwise, ArrowLeft, Ear, Microphone, MicrophoneSlash, PenNib, Warning } from '@phosphor-icons/react'
+import { api, type Lang, type Note } from './lib/api'
+import { SHORTCUTS_KEY, useStoredState } from './lib/hooks'
+import { announce } from './lib/announce'
+import { CommandListener, cues, setPrimaryHandler, speak, voiceCommandsSupported } from './lib/voice'
+import { BigButton } from './components/BigButton'
+import { Home } from './screens/Home'
+import { Recording } from './screens/Recording'
+import { SpeakNote } from './screens/SpeakNote'
+import { Study } from './screens/Study'
+>>>>>>> origin/main
 import { Quiz } from './screens/Quiz'
 import { Flashcards } from './screens/Flashcards'
 
 type Screen =
   | { name: 'home' }
   | { name: 'recording'; key: number }
-  | { name: 'processing'; sessionId: number }
+  | { name: 'speak'; key: number }
+  | { name: 'processing'; sessionId: number; mode: 'lecture' | 'dictation' }
   | { name: 'notes' }
   | { name: 'quiz' }
+<<<<<<< HEAD
   | { name: 'flashcards' }
   | { name: 'error'; message: string; retrySessionId?: number }
+=======
+  | { name: 'error'; message: string; retrySessionId?: number; retryMode?: 'lecture' | 'dictation' }
+>>>>>>> origin/main
 
 const NOD_STATUS: Record<NodStatus, string> = {
   off: '',
@@ -34,7 +53,7 @@ const NOD_STATUS: Record<NodStatus, string> = {
 export default function App() {
   const [screen, setScreen] = useState<Screen>({ name: 'home' })
   const [lang, setLang] = useStoredState<Lang>('ln.lang', 'en')
-  const [course, setCourse] = useStoredState('ln.course', 'Data Structures')
+  const [course, setCourse] = useStoredState('ln.course.v2', '')
   const [note, setNote] = useState<Note | null>(null)
   const [answerSec, setAnswerSec] = useStoredState('ln.answerSec', 15)
   const [shortcuts, setShortcuts] = useStoredState(SHORTCUTS_KEY, true)
@@ -44,6 +63,7 @@ export default function App() {
   const [signInError, setSignInError] = useState(false)
   const [heard, setHeard] = useState('')
   const [listening, setListening] = useState(false)
+<<<<<<< HEAD
   const [headNodOn, setHeadNodOn] = useStoredState('ln.headNod', false)
   const [nodSensitivity, setNodSensitivity] = useStoredState<NodSensitivity>('ln.nodSensitivity', 'normal')
   const [nodCamera, setNodCamera] = useStoredState('ln.nodCamera', '')
@@ -55,12 +75,19 @@ export default function App() {
     setHeard('double nod')
     announce('Double nod')
   })
+=======
+  const [voiceError, setVoiceError] = useState('')
+  const screenRef = useRef(screen)
+  const finishRef = useRef<(() => void) | null>(null)
+  screenRef.current = screen
+>>>>>>> origin/main
 
   useEffect(() => {
     const titles: Record<Screen['name'], string> = {
       home: 'Start a lecture',
       recording: 'Recording',
-      processing: 'Building notes',
+      speak: 'Speak a note',
+      processing: 'Saving note',
       notes: note?.title ?? 'Notes',
       quiz: 'Quiz',
       flashcards: 'Flashcards',
@@ -71,6 +98,7 @@ export default function App() {
   }, [screen, note])
 
   useEffect(() => {
+<<<<<<< HEAD
     api.health()
       .then((h) => {
         setDemoMode(h.demo_mode)
@@ -101,12 +129,54 @@ export default function App() {
       window.removeEventListener('ln-signed-out', signedOut)
       listener.stop()
       registerCommandListener(null)
+=======
+    api.health().then((h) => setDemoMode(h.demo_mode)).catch(() => setDemoMode(null))
+    const listener = new CommandListener(
+      (cmd, text) => {
+        setHeard(text)
+        if (cmd) announce(`Heard: ${text}`)
+      },
+      setListening,
+      setVoiceError,
+    )
+    ;(window as unknown as { __biireVoice?: CommandListener }).__biireVoice = listener
+    void listener.enable()
+
+    // start / over always handled here — do not depend on the visible screen's useControls.
+    setPrimaryHandler((cmd) => {
+      if (cmd === 'start' && screenRef.current.name === 'home') {
+        setScreen({ name: 'recording', key: Date.now() })
+      }
+      if (cmd === 'stop') {
+        finishRef.current?.()
+      }
+    })
+
+    return () => {
+      setPrimaryHandler(null)
+      delete (window as unknown as { __biireVoice?: CommandListener }).__biireVoice
+      listener.stop()
+>>>>>>> origin/main
     }
   }, [])
 
   useEffect(() => {
+<<<<<<< HEAD
     if (listenerRef.current) listenerRef.current.requireWake = requireWake
   }, [requireWake])
+=======
+    const voice = (window as unknown as { __biireVoice?: CommandListener }).__biireVoice
+    if (!voice) return
+    // While recording, the lecture mic owns the device — pause commands.
+    // "over" is still caught from the live transcript (and Enter).
+    if (screen.name === 'recording' || screen.name === 'speak') {
+      voice.stop()
+      setListening(false)
+    } else {
+      void voice.enable()
+    }
+  }, [screen])
+>>>>>>> origin/main
 
   useEffect(() => {
     if (!heard) return
@@ -115,7 +185,12 @@ export default function App() {
   }, [heard])
 
   const startClass = () => setScreen({ name: 'recording', key: Date.now() })
+  const startSpeakNote = () => setScreen({ name: 'speak', key: Date.now() })
+  const registerFinish = (fn: (() => void) | null) => {
+    finishRef.current = fn
+  }
 
+<<<<<<< HEAD
   /** With `withoutQueued`, parts still saved in this browser are left out of the notes (and upload later). */
   async function buildNotes(sessionId: number, withoutQueued = false) {
     setScreen({ name: 'processing', sessionId })
@@ -133,14 +208,30 @@ export default function App() {
         }
       }
       const n = await api.endSession(sessionId, lang)
+=======
+  async function buildNotes(sessionId: number, mode: 'lecture' | 'dictation' = 'lecture') {
+    setScreen({ name: 'processing', sessionId, mode })
+    try {
+      const n = await api.endSession(sessionId, lang, mode)
+>>>>>>> origin/main
       setNote(n)
       setScreen({ name: 'notes' })
       cues.correct()
-      announce(`Your notes are ready: ${n.title}`)
-      speak(`Your notes are ready: ${n.title}. Say "read notes" or "quiz me".`, 'en')
+      announce(`Saved to ${n.course_name}: ${n.title}`)
+      speak(
+        mode === 'dictation'
+          ? `Your note is saved in ${n.course_name}: ${n.title}.`
+          : `Your notes are ready: ${n.title}. Press Q for a quiz, or open flashcards from the tabs.`,
+        'en',
+      )
     } catch (e) {
       cues.error()
-      setScreen({ name: 'error', message: e instanceof Error ? e.message : 'Could not build notes', retrySessionId: sessionId })
+      setScreen({
+        name: 'error',
+        message: e instanceof Error ? e.message : 'Could not save notes',
+        retrySessionId: sessionId,
+        retryMode: mode,
+      })
     }
   }
 
@@ -228,7 +319,11 @@ export default function App() {
             ) : (
               <MicrophoneSlash aria-hidden="true" weight="bold" className="size-6" />
             )}
+<<<<<<< HEAD
             {!voiceOn ? 'Voice control needs Chrome or Edge' : listening ? 'Listening' : 'Voice control off'}
+=======
+            {!voiceOn ? 'Voice needs Chrome or Edge' : listening ? 'Listening' : 'Voice off'}
+>>>>>>> origin/main
           </span>
           {headNod.status !== 'off' && (
             <span className="flex items-center gap-2 font-semibold text-muted-foreground">
@@ -242,6 +337,12 @@ export default function App() {
           )}
         </span>
       </header>
+
+      {voiceError && (
+        <p role="alert" className="mx-6 mt-3 rounded-xl bg-destructive/15 px-4 py-3 text-lg font-semibold text-destructive">
+          {voiceError}
+        </p>
+      )}
 
       {heard && (
         <div
@@ -263,6 +364,7 @@ export default function App() {
           setAnswerSec={setAnswerSec}
           shortcuts={shortcuts}
           setShortcuts={setShortcuts}
+<<<<<<< HEAD
           headNodOn={headNodOn}
           setHeadNodOn={setHeadNodOn}
           nodSensitivity={nodSensitivity}
@@ -276,8 +378,11 @@ export default function App() {
           requireWake={requireWake}
           setRequireWake={setRequireWake}
           headNod={headNod}
+=======
+>>>>>>> origin/main
           listening={listening}
           onStart={startClass}
+          onSpeakNote={startSpeakNote}
           onOpenNote={openNote}
           onBuildNotes={(id) => buildNotes(id)}
         />
@@ -287,10 +392,27 @@ export default function App() {
         <Recording
           key={screen.key}
           course={course}
+<<<<<<< HEAD
           speed={liveSpeed}
           micId={micId}
           onFinished={buildNotes}
+=======
+          onFinished={(id) => buildNotes(id, 'lecture')}
+>>>>>>> origin/main
           onFailed={(message) => setScreen({ name: 'error', message })}
+          onHome={() => setScreen({ name: 'home' })}
+          registerFinish={registerFinish}
+        />
+      )}
+
+      {screen.name === 'speak' && (
+        <SpeakNote
+          key={screen.key}
+          course={course}
+          onFinished={(id) => buildNotes(id, 'dictation')}
+          onFailed={(message) => setScreen({ name: 'error', message })}
+          onHome={() => setScreen({ name: 'home' })}
+          registerFinish={registerFinish}
         />
       )}
 
@@ -302,17 +424,31 @@ export default function App() {
           className="flex min-h-[80vh] flex-col items-center justify-center gap-6 p-6 text-center"
         >
           <div aria-hidden="true" className="size-20 animate-spin rounded-full border-8 border-muted border-t-primary" />
-          <h1 className="text-4xl font-bold">Building your notes…</h1>
-          <p className="text-2xl text-muted-foreground">Definitions, exam hints and takeaways</p>
+          <h1 className="text-4xl font-bold">
+            {screen.mode === 'dictation' ? 'Saving your note…' : 'Building your notes…'}
+          </h1>
+          <p className="text-2xl text-muted-foreground">
+            {screen.mode === 'dictation'
+              ? 'Cleaning up what you said and filing it in your notebooks'
+              : 'Definitions, exam hints and takeaways'}
+          </p>
         </main>
       )}
 
       {screen.name === 'notes' && note && (
+<<<<<<< HEAD
         <Notes
           note={note}
           onRenamed={setNote}
           onQuiz={() => setScreen({ name: 'quiz' })}
           onFlashcards={() => setScreen({ name: 'flashcards' })}
+=======
+        <Study
+          key={note.id}
+          note={note}
+          answerSec={answerSec}
+          onQuiz={() => setScreen({ name: 'quiz' })}
+>>>>>>> origin/main
           onNewClass={startClass}
           onHome={() => setScreen({ name: 'home' })}
         />
@@ -338,7 +474,7 @@ export default function App() {
           {screen.retrySessionId !== undefined && (
             <BigButton
               icon={ArrowClockwise}
-              onClick={() => buildNotes(screen.retrySessionId!)}
+              onClick={() => buildNotes(screen.retrySessionId!, screen.retryMode ?? 'lecture')}
               hint="Your recording is saved"
             >
               Try again

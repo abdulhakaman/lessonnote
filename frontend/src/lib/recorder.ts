@@ -5,7 +5,7 @@ const WORKLET = `
 class Capture extends AudioWorkletProcessor {
   process(inputs) {
     const ch = inputs[0] && inputs[0][0];
-    if (ch) this.port.postMessage(ch.slice(0));
+    if (ch && ch.length) this.port.postMessage(Float32Array.from(ch));
     return true;
   }
 }
@@ -34,13 +34,18 @@ export class ChunkRecorder {
   private ctx?: AudioContext
   private stream?: MediaStream
   private node?: AudioWorkletNode
+<<<<<<< HEAD
   /** Holds the capture graph open without playing the mic back through the speakers. */
   private sink?: MediaStreamAudioDestinationNode
+=======
+  private silent?: GainNode
+>>>>>>> origin/main
   private frames: Float32Array[] = []
   private frameSamples = 0
   private totalSamples = 0
   private chunkStartSample = 0
   private currentLevel = 0
+<<<<<<< HEAD
   private quietSamples = 0
   private speechPeak = 0
   private dcIn: number | null = null
@@ -51,13 +56,22 @@ export class ChunkRecorder {
    * `onSilent` is called instead of `onChunk`. 0 keeps everything.
    * With `minSec` below `chunkSec`, a chunk is cut at the first pause after `minSec`,
    * so text arrives sooner and words are not split; `chunkSec` is the upper limit.
+=======
+
+  /**
+   * Chunks whose loudest sample is below `minPeak` (0..1) are treated as silence:
+   * `onSilent` is called instead of `onChunk`. 0 keeps everything.
+>>>>>>> origin/main
    */
   constructor(
     private chunkSec: number,
     private onChunk: ChunkHandler,
     private minPeak = 0,
     private onSilent: () => void = () => {},
+<<<<<<< HEAD
     private minSec = chunkSec,
+=======
+>>>>>>> origin/main
   ) {}
 
   /** The input device the browser picked, e.g. "Microphone Array (Realtek)". */
@@ -70,6 +84,7 @@ export class ChunkRecorder {
     return this.currentLevel
   }
 
+<<<<<<< HEAD
   async start(deviceId = '') {
     // Chrome's processing outputs pure silence for some drivers' offset signal; gain and offset are handled here instead.
     const audio: MediaTrackConstraints = {
@@ -87,25 +102,55 @@ export class ChunkRecorder {
         audio: { channelCount: 1, echoCancellation: false, noiseSuppression: false, autoGainControl: false },
       })
     }
+=======
+  async start() {
+    // Soft speech: AGC on, noise suppression / AEC off (AEC often zeros quiet lecture mics).
+    this.stream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        channelCount: 1,
+        echoCancellation: false,
+        noiseSuppression: false,
+        autoGainControl: true,
+      },
+    })
+>>>>>>> origin/main
     try {
       this.ctx = new AudioContext({ sampleRate: 16000 })
     } catch {
       this.ctx = new AudioContext()
     }
+<<<<<<< HEAD
     await this.ctx.resume()
     if (this.ctx.state !== 'running') {
       throw new Error('Chrome blocked microphone audio. Click Start class again.')
     }
+=======
+    if (this.ctx.state === 'suspended') await this.ctx.resume()
+
+>>>>>>> origin/main
     const url = URL.createObjectURL(new Blob([WORKLET], { type: 'application/javascript' }))
     await this.ctx.audioWorklet.addModule(url)
     URL.revokeObjectURL(url)
+
     const source = this.ctx.createMediaStreamSource(this.stream)
     this.node = new AudioWorkletNode(this.ctx, 'capture')
+<<<<<<< HEAD
     this.node.port.onmessage = (e: MessageEvent<Float32Array>) => this.push(new Float32Array(e.data))
     source.connect(this.node)
     // Playing the mic into the speakers makes the recording empty on this driver. Keep the graph alive without playback.
     this.sink = this.ctx.createMediaStreamDestination()
     this.node.connect(this.sink)
+=======
+    this.node.port.onmessage = (e: MessageEvent<Float32Array>) => this.push(e.data)
+
+    // Worklet only runs when connected into the graph. Mute the output so speakers
+    // stay quiet (avoids feedback) without dropping the capture path.
+    this.silent = this.ctx.createGain()
+    this.silent.gain.value = 0
+    source.connect(this.node)
+    this.node.connect(this.silent)
+    this.silent.connect(this.ctx.destination)
+>>>>>>> origin/main
   }
 
   elapsedSec() {
@@ -121,10 +166,18 @@ export class ChunkRecorder {
     if (!this.ctx) return
     const rate = this.ctx.sampleRate
     if (this.frameSamples > rate * 0.5) this.flush()
-    this.node?.disconnect()
+    try {
+      this.node?.disconnect()
+      this.silent?.disconnect()
+    } catch {
+      /* already disconnected */
+    }
     this.stream?.getTracks().forEach((t) => t.stop())
     await this.ctx.close()
     this.ctx = undefined
+    this.node = undefined
+    this.silent = undefined
+    this.stream = undefined
   }
 
   private removeOffset(frame: Float32Array) {
@@ -139,7 +192,10 @@ export class ChunkRecorder {
   }
 
   private push(frame: Float32Array) {
+<<<<<<< HEAD
     this.removeOffset(frame)
+=======
+>>>>>>> origin/main
     let p = 0
     for (let i = 0; i < frame.length; i++) p = Math.max(p, Math.abs(frame[i]))
     this.currentLevel = Math.max(p, this.currentLevel * 0.85)
@@ -170,10 +226,15 @@ export class ChunkRecorder {
     this.chunkStartSample += this.frameSamples
     this.frames = []
     this.frameSamples = 0
+<<<<<<< HEAD
     // One full-scale click must not hide quiet speech, or count as speech by itself.
     limitSpikes(samples)
     const p = peak(samples)
     if (this.minPeak > 0 && rms(samples) < this.minPeak * 0.25) {
+=======
+    const p = peak(samples)
+    if (this.minPeak > 0 && p < this.minPeak) {
+>>>>>>> origin/main
       this.onSilent()
       return
     }
@@ -182,6 +243,7 @@ export class ChunkRecorder {
   }
 }
 
+<<<<<<< HEAD
 function rms(samples: Float32Array): number {
   let s = 0
   for (let i = 0; i < samples.length; i++) s += samples[i] * samples[i]
@@ -198,16 +260,25 @@ function limitSpikes(samples: Float32Array) {
   }
 }
 
+=======
+>>>>>>> origin/main
 function peak(samples: Float32Array): number {
   let p = 0
   for (let i = 0; i < samples.length; i++) p = Math.max(p, Math.abs(samples[i]))
   return p
 }
 
+<<<<<<< HEAD
 /** Boosts quiet recordings (far-away lecturer, laptop mic) so speech models hear them, up to 8x. */
 function normalize(samples: Float32Array, p: number) {
   if (p <= 0) return
   const gain = Math.min(8, 0.9 / p)
+=======
+/** Boosts quiet / low-level recordings so speech models hear them (up to 32x). */
+function normalize(samples: Float32Array, p: number) {
+  if (p <= 0) return
+  const gain = Math.min(32, 0.95 / p)
+>>>>>>> origin/main
   if (gain <= 1) return
   for (let i = 0; i < samples.length; i++) samples[i] *= gain
 }

@@ -6,7 +6,7 @@ const BCP47: Record<Lang, string> = { en: 'en-US', am: 'am-ET', om: 'om-ET' }
 let voices: SpeechSynthesisVoice[] = []
 let speechToken = 0
 
-if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+if ('speechSynthesis' in window) {
   const load = () => (voices = speechSynthesis.getVoices())
   load()
   speechSynthesis.onvoiceschanged = load
@@ -44,7 +44,7 @@ export function stopSpeaking() {
   if ('speechSynthesis' in window) speechSynthesis.cancel()
 }
 
-// ---------- Audio cues (so the student never has to look at the screen) ----------
+// ---------- Audio cues ----------
 
 let cueCtx: AudioContext | null = null
 
@@ -71,78 +71,198 @@ export const cues = {
   error: () => beep(220, 400),
 }
 
-// ---------- Voice commands (English wake phrases via the Web Speech API) ----------
+// ---------- Voice commands ----------
 
-/** `nod` comes from the head-nod watcher, not from speech. */
 export type Command =
   | 'start'
   | 'stop'
   | 'bookmark'
   | 'quiz'
-  | 'flashcards'
-  | 'flip'
-  | 'gotit'
-  | 'again'
   | 'read'
   | 'done'
   | 'home'
+  | 'flip'
+  | 'next'
+  | 'previous'
+  | 'notes'
+  | 'cards'
+  | 'ask'
+  | 'plan'
+  | 'materials'
+  | 'speaknote'
+  | 'starttab'
   | 'notebooks'
-  | 'nod'
+  | 'settings'
 
-const PATTERNS: [Command, RegExp][] = [
-  ['start', /\b(start|begin) (the )?(class|lecture|recording)\b/],
-  ['stop', /\b(end|stop|finish) (the )?(class|lecture|recording)\b/],
-  ['bookmark', /\b(bookmark|mark (this|that))\b/],
-  ['quiz', /\b(start (the )?quiz|quiz me|test me)\b/],
-  ['flashcards', /\b(flash ?cards?|study cards)\b/],
+const STOP_WORDS = [
+  'over',
+  'ova',
+  'ober',
+  'ovar',
+  'ofer',
+  'ouver',
+  'rover',
+  'hover',
+  'owen',
+  'oval',
+  'avo',
+  'finish',
+  'finished',
+]
+const START_WORDS = ['start', 'started', 'starts', 'begin', 'begun', 'stark', 'stat', 'starr']
+
+const PHRASES: [Command, RegExp][] = [
+  ['quiz', /\b(start (the )?quiz|quiz me|test me|give me (a |the )?quiz|quiz time)\b/],
+  ['starttab', /\b((go to|open|show) (the )?start( tab| screen)?|start tab|start screen)\b/],
+  ['speaknote', /\b(take|speak|dictate) (a |my )?note\b|\bnew note\b/],
   ['flip', /\b(flip( it| the card)?|show (me )?(the )?answer|turn (it )?over)\b/],
-  ['gotit', /\b(got it|i knew (it|that))\b/],
-  ['again', /\b(again|i forgot|didn'?t know)\b/],
   ['read', /\bread (my |the )?notes\b/],
   ['done', /\b(i'?m done|that'?s my answer|next question)\b/],
-  ['home', /\b(go home|main menu)\b/],
-  ['notebooks', /\b(open|show) (my |the )?(notebooks?|notes list)\b/],
+  ['home', /\b(go home|main menu|home screen)\b/],
+  ['next', /\bnext( card| one)?\b/],
+  ['previous', /\b(previous|last card|go back)( card| one)?\b/],
+  ['cards', /\b((open |show |go to )?(the )?flash ?cards?|flash ?cards?)\b/],
+  ['ask', /\b((open |show |go to )?(the )?(ask|chat|tutor)|ask (a |the )?question|ask the tutor)\b/],
+  ['plan', /\b((open |show |go to )?(my |the )?study plan)\b/],
+  ['materials', /\b((open |show |go to )?(my |the )?(materials|files|slides))\b/],
+  ['notes', /\b((open |show |go to )?(my |the )?notes)\b/],
+  ['notebooks', /\b((open |show |go to )?(my |the )?notebooks?)\b/],
+  ['settings', /\b((open |show |go to )?(the )?settings?|class setup)\b/],
+  ['bookmark', /\b(bookmark|book mark|mark (this|that|it))\b/],
+  ['stop', /\b(end|stop|finish) (the )?(class|lecture|recording|note)\b|\bsave (the |my )?note\b/],
+  ['start', /\b(start|begin) (the )?(class|lecture|recording)\b/],
 ]
 
-/**
- * "Hey Biʼire", plus the ways English speech recognition tends to mishear the name. The greeting
- * is required because the loose spellings ("beer", "bear") are ordinary words on their own.
- */
-const WAKE = /\b(?:hey|hi|ok|okay),? (?:bi[ʼ'’]?ire|bee? ?ire|bee? ?ira|bihire|biere|beery?|bear|biri|bira|biya|bia)\b/
+const WORD_ALIASES: [Command, string[]][] = [
+  ['quiz', ['quiz', 'quizzes', 'quis', 'quest', 'quests', 'quizzy']],
+  ['bookmark', ['bookmark', 'bookmarks']],
+  ['home', ['home']],
+  ['next', ['next']],
+  ['previous', ['previous', 'back']],
+  ['cards', ['cards', 'card', 'flashcards', 'flashcard']],
+  ['ask', ['ask', 'tutor', 'chat']],
+  ['plan', ['plan']],
+  ['materials', ['materials', 'files', 'slides']],
+  ['notes', ['notes']],
+  ['notebooks', ['notebooks', 'notebook']],
+  ['settings', ['settings', 'setting']],
+  ['flip', ['flip', 'flipped']],
+  ['read', ['read']],
+  ['done', ['done']],
+]
 
-/** How long a bare wake phrase keeps the listener ready for a command. */
-export const WAKE_WINDOW_MS = 5000
+const FILLER = new Set(['um', 'uh', 'erm', 'ah', 'oh', 'okay', 'ok', 'please', 'hey', 'yeah', 'yes', 'the', 'a', 'my'])
 
-export interface Match {
-  command?: Command
-  /** The wake phrase was heard with no command after it. */
-  woke?: boolean
+export function cleanHeard(raw: string) {
+  return raw
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s']/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
 }
 
-/**
- * With `requireWake`, a command counts only after the wake phrase, either in the same breath
- * ("hey Biʼire, bookmark") or within WAKE_WINDOW_MS of saying it alone (`armed`).
- */
-export function matchCommand(heard: string, requireWake: boolean, armed: boolean): Match {
-  const text = heard.toLowerCase()
-  const wake = WAKE.exec(text)
-  const rest = wake ? text.slice(wake.index + wake[0].length) : text
-  if (!wake && requireWake && !armed) return {}
-  const hit = PATTERNS.find(([, re]) => re.test(rest))
-  if (hit) return { command: hit[0] }
-  return wake ? { woke: true } : {}
+function editDistance(a: string, b: string): number {
+  if (a === b) return 0
+  if (!a.length) return b.length
+  if (!b.length) return a.length
+  const row = Array.from({ length: b.length + 1 }, (_, i) => i)
+  for (let i = 0; i < a.length; i++) {
+    let prev = i + 1
+    for (let j = 0; j < b.length; j++) {
+      const cur = a[i] === b[j] ? row[j]! : 1 + Math.min(row[j]!, row[j + 1]!, prev)
+      row[j] = prev
+      prev = cur
+    }
+    row[b.length] = prev
+  }
+  return row[b.length]!
+}
+
+function closeTo(word: string, targets: string[]): boolean {
+  for (const t of targets) {
+    if (word === t) return true
+    if (word.length >= 3 && t.length >= 3 && Math.abs(word.length - t.length) <= 1 && editDistance(word, t) <= 1) {
+      return true
+    }
+  }
+  return false
+}
+
+function contentWords(heard: string): string[] {
+  return heard.split(' ').filter((w) => w && !FILLER.has(w))
+}
+
+export function looksLikeStop(raw: string) {
+  const heard = cleanHeard(raw)
+  if (!heard) return false
+  if (/\b(end|stop|finish) (the )?(class|lecture|recording|note)\b/.test(heard)) return true
+  if (/\bsave (the |my )?note\b/.test(heard)) return true
+  const words = contentWords(heard)
+  if (words.length === 0 || words.length > 4) return false
+  // Last content word must be over (avoids "over the years" in lecture text)
+  return closeTo(words[words.length - 1]!, STOP_WORDS)
+}
+
+export function looksLikeStart(raw: string) {
+  const heard = cleanHeard(raw)
+  if (!heard) return false
+  if (/\b(start|begin) (the )?(class|lecture|recording)\b/.test(heard)) return true
+  const words = contentWords(heard)
+  if (words.length === 0 || words.length > 4) return false
+  return closeTo(words[words.length - 1]!, START_WORDS)
+}
+
+function matchShortCommand(heard: string): Command | null {
+  const words = contentWords(heard)
+  if (words.length === 0 || words.length > 5) return null
+  const last = words[words.length - 1]!
+  const prev = words.length > 1 ? words[words.length - 2]! : ''
+
+  // start / over: accept if either of the last two content words matches
+  const tail2 = words.slice(-2)
+  if (tail2.some((w) => closeTo(w, STOP_WORDS))) return 'stop'
+  if (tail2.some((w) => closeTo(w, START_WORDS))) return 'start'
+
+  if (last === 'me' && closeTo(prev, ['quiz', 'quis', 'quest', 'quests'])) return 'quiz'
+
+  for (const [cmd, aliases] of WORD_ALIASES) {
+    if (closeTo(last, aliases)) return cmd
+  }
+  return null
+}
+
+export function matchCommand(raw: string): Command | null {
+  const heard = cleanHeard(raw)
+  if (!heard) return null
+  const tail = heard.split(' ').slice(-5).join(' ')
+  for (const [cmd, re] of PHRASES) {
+    if (cmd === 'start' || cmd === 'stop') continue // handled by short matcher with aliases
+    if (re.test(heard) || re.test(tail)) return cmd
+  }
+  // Priority: start and over (including fuzzy aliases)
+  const short = matchShortCommand(heard) ?? matchShortCommand(tail)
+  if (short === 'start' || short === 'stop') return short
+  if (looksLikeStop(heard)) return 'stop'
+  if (looksLikeStart(heard)) return 'start'
+  return short
 }
 
 type Handler = (c: Command) => void
 let activeHandler: Handler | null = null
+/** App-level start/over (and optional others) — always tried before the screen handler. */
+let primaryHandler: Handler | null = null
 
-/** The currently visible screen registers what each command does. */
 export function setCommandHandler(h: Handler | null) {
   activeHandler = h
 }
 
-export function dispatchCommand(c: Command) {
-  activeHandler?.(c)
+export function setPrimaryHandler(h: Handler | null) {
+  primaryHandler = h
+}
+
+function dispatchCommand(cmd: Command) {
+  primaryHandler?.(cmd)
+  activeHandler?.(cmd)
 }
 
 export function voiceCommandsSupported() {
@@ -150,98 +270,160 @@ export function voiceCommandsSupported() {
   return Boolean(w.SpeechRecognition || w.webkitSpeechRecognition)
 }
 
+export async function unlockMicrophone(): Promise<boolean> {
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+    stream.getTracks().forEach((t) => t.stop())
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Short-utterance recognition loop (continuous=false).
+ * Chrome hears single words like "start" / "over" much more reliably this way.
+ */
 export class CommandListener {
   private rec: any = null
   private running = false
-  private fired = new Set<number>()
-  private woken = new Set<number>()
+  private generation = 0
   private lastFire = 0
-  private armedUntil = 0
-  requireWake = false
+  private lastCmd: Command | null = null
+  private lastShown = ''
 
   constructor(
-    private onHeard: (cmd: Command, heard: string) => void,
+    private onHeard: (cmd: Command | null, heard: string) => void,
     private onListening: (on: boolean) => void = () => {},
-    private onWake: () => void = () => {},
+    private onError: (message: string) => void = () => {},
   ) {}
+
+  get isRunning() {
+    return this.running
+  }
+
+  async enable() {
+    const ok = await unlockMicrophone()
+    if (!ok) {
+      this.onError('Allow the microphone in the address bar so voice commands work.')
+    } else {
+      this.onError('')
+    }
+    this.start()
+    return ok
+  }
 
   start() {
     const w = window as any
     const SR = w.SpeechRecognition || w.webkitSpeechRecognition
-    if (!SR || this.running) return
+    if (!SR) {
+      this.onError('Voice commands need Chrome or Edge.')
+      return
+    }
+    if (this.running) return
     this.running = true
-    const rec = new SR()
-    rec.lang = 'en-US'
-    rec.continuous = true
-    rec.interimResults = true
-    rec.onresult = (e: any) => {
-      for (let i = e.resultIndex; i < e.results.length; i++) {
-        if (this.fired.has(i)) continue
-        const heard: string = e.results[i][0].transcript.toLowerCase()
-        const now = Date.now()
-        const { command, woke } = matchCommand(heard, this.requireWake, now < this.armedUntil)
-        if (woke && !this.woken.has(i)) {
-          this.woken.add(i)
-          this.armedUntil = now + WAKE_WINDOW_MS
-          this.onWake()
-        }
-        if (!command || now - this.lastFire < 1500) continue
-        this.fired.add(i)
-        this.lastFire = now
-        this.armedUntil = 0
-        this.onHeard(command, heard.trim())
-        dispatchCommand(command)
-      }
-    }
-    rec.onaudiostart = () => this.onListening(true)
-    rec.onerror = (e: any) => {
-      if (e.error === 'not-allowed' || e.error === 'service-not-allowed') this.running = false
-    }
-    this.rec = rec
-    rec.onend = () => {
-      // A replaced recognizer (stop, then start) must not restart the old one.
-      if (this.rec !== rec) return
-      this.fired.clear()
-      this.woken.clear()
-      // Chrome ends recognition every so often; we restart right away, so only report a real stop.
-      if (this.running) setTimeout(() => this.running && this.rec === rec && safeStart(rec), 250)
-      else this.onListening(false)
-    }
-    safeStart(rec)
+    this.spawn()
   }
 
   stop() {
     this.running = false
+    this.generation++
     const rec = this.rec
     this.rec = null
-    rec?.abort()
+    try {
+      rec?.abort()
+    } catch {
+      /* ignore */
+    }
     this.onListening(false)
   }
-}
 
-let commandListener: CommandListener | null = null
+  private spawn() {
+    const w = window as any
+    const SR = w.SpeechRecognition || w.webkitSpeechRecognition
+    if (!SR || !this.running) return
 
-export function registerCommandListener(listener: CommandListener | null) {
-  commandListener = listener
-}
+    const gen = ++this.generation
+    const rec = new SR()
+    this.rec = rec
 
-/**
- * Stops speech recognition before lecture capture opens the microphone.
- * If recognition is already holding the mic, Chrome often gives the recorder a silent track.
- */
-export function yieldMicToRecorder(): Promise<void> {
-  commandListener?.stop()
-  return new Promise((resolve) => setTimeout(resolve, 300))
-}
+    rec.lang = 'en-US'
+    // Non-continuous + rapid restart = much better short-word detection for start/over.
+    rec.continuous = false
+    rec.interimResults = true
+    rec.maxAlternatives = 5
 
-export function resumeCommandListener() {
-  commandListener?.start()
-}
+    rec.onstart = () => {
+      if (gen !== this.generation) return
+      this.onListening(true)
+      this.onError('')
+    }
 
-function safeStart(rec: any) {
-  try {
-    rec.start()
-  } catch {
-    // already started
+    rec.onresult = (e: any) => {
+      if (gen !== this.generation) return
+      for (let i = e.resultIndex; i < e.results.length; i++) {
+        let cmd: Command | null = null
+        let heard = ''
+        for (let a = 0; a < e.results[i].length; a++) {
+          const t = e.results[i][a].transcript as string
+          const hit = matchCommand(t)
+          if (hit) {
+            cmd = hit
+            heard = t
+            break
+          }
+          if (!heard) heard = t
+        }
+        const cleaned = cleanHeard(heard)
+        if (!cleaned) continue
+
+        if (cleaned !== this.lastShown || cmd) {
+          this.lastShown = cleaned
+          this.onHeard(cmd, cleaned)
+        }
+
+        if (!cmd) continue
+        const isFinal = Boolean(e.results[i].isFinal)
+        const short = cleaned.split(' ').length <= 4
+        if (!isFinal && !short) continue
+        if (Date.now() - this.lastFire < 800 && this.lastCmd === cmd) continue
+
+        this.lastFire = Date.now()
+        this.lastCmd = cmd
+        dispatchCommand(cmd)
+      }
+    }
+
+    rec.onerror = (ev: any) => {
+      if (gen !== this.generation) return
+      const err = String(ev.error || '')
+      if (err === 'not-allowed' || err === 'service-not-allowed') {
+        this.running = false
+        this.onListening(false)
+        this.onError('Microphone blocked. Allow the mic in the address bar.')
+        return
+      }
+      if (err === 'network') this.onError('Speech service offline. Check your internet.')
+    }
+
+    rec.onend = () => {
+      if (gen !== this.generation) return
+      if (!this.running) {
+        this.onListening(false)
+        return
+      }
+      // Immediate restart for the next short phrase
+      setTimeout(() => {
+        if (this.running && gen === this.generation) this.spawn()
+      }, 60)
+    }
+
+    try {
+      rec.start()
+    } catch {
+      setTimeout(() => {
+        if (this.running && gen === this.generation) this.spawn()
+      }, 250)
+    }
   }
 }
